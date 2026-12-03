@@ -33,6 +33,7 @@ import {
   renderTemplateToHtml,
 } from '../services/receiptTemplate';
 import { PaymentReceiptEmailData, sendGmailReceipt } from '../services/gmail';
+import { ensureGmailAccessToken } from '../firebase';
 
 interface ReceiptTemplateCustomizerProps {
   user: FirebaseUser | null;
@@ -172,6 +173,7 @@ export const ReceiptTemplateCustomizer: React.FC<ReceiptTemplateCustomizerProps>
     setTestSendStatus(null);
 
     try {
+      await ensureGmailAccessToken();
       const targetEmail = user.email || sampleData.recipientEmail;
       await sendGmailReceipt({
         ...sampleData,

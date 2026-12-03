@@ -26,7 +26,17 @@ import {
   DollarSign,
   ArrowDownLeft,
   ChevronRight,
+  Mail,
+  Search,
+  X,
 } from 'lucide-react';
+import { User as FirebaseUser } from 'firebase/auth';
+import { ensureGmailAccessToken } from '../firebase';
+import {
+  searchGmailReceiptsByNumber,
+  NumberReceiptSearchResult,
+  PaymentReceiptEmailData,
+} from '../services/gmail';
 import {
   VirtualCardDetails,
   CardTransaction,
@@ -39,10 +49,17 @@ import {
 } from '../services/virtualCard';
 
 interface VirtualCardTabProps {
+  user?: FirebaseUser | null;
+  onDispatchReceiptModal?: (data: PaymentReceiptEmailData) => void;
+  isGmailConnected?: boolean;
   lang?: 'bn' | 'en';
 }
 
-export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({ lang = 'bn' }) => {
+export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({
+  user,
+  onDispatchReceiptModal,
+  lang = 'bn',
+}) => {
   const [card, setCard] = useState<VirtualCardDetails>(getVirtualCard());
   const [transactions, setTransactions] = useState<CardTransaction[]>(getCardTransactions());
   const [revealCard, setRevealCard] = useState<boolean>(false);
@@ -67,7 +84,23 @@ export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({ lang = 'bn' }) =
   const [isProcessingPayment, setIsProcessingPayment] = useState<boolean>(false);
   const [showOtpChallenge, setShowOtpChallenge] = useState<boolean>(false);
   const [otpCode, setOtpCode] = useState<string>('729481');
-  const [paymentFeedback, setPaymentFeedback] = useState<{ success: boolean; msg: string; remaining?: number } | null>(null);
+  const [paymentFeedback, setPaymentFeedback] = useState<{
+    success: boolean;
+    msg: string;
+    remaining?: number;
+    referenceNo?: string;
+    targetAccount?: string;
+    amountUsd?: number;
+    amountBdt?: number;
+    merchant?: string;
+  } | null>(null);
+
+  // Recipient Number -> Gmail Receipt Lookup & Dispatch State
+  const [searchingGmail, setSearchingGmail] = useState<boolean>(false);
+  const [gmailLookupError, setGmailLookupError] = useState<string | null>(null);
+  const [gmailLookupResult, setGmailLookupResult] = useState<NumberReceiptSearchResult | null>(null);
+  const [targetRecipientGmail, setTargetRecipientGmail] = useState<string>('');
+  const [targetCustomerName, setTargetCustomerName] = useState<string>('');
 
   useEffect(() => {
     setCard(getVirtualCard());
@@ -197,10 +230,75 @@ export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({ lang = 'bn' }) =
         success: res.success,
         msg: res.message,
         remaining: res.updatedCard.balanceUsd,
+        referenceNo: res.transaction.referenceNo,
+        targetAccount: simTargetAccount,
+        amountUsd: simAmountUsd,
+        amountBdt: simAmountBdt,
+        merchant: simMerchantName,
       });
 
-      setTimeout(() => setPaymentFeedback(null), 8000);
+      setTimeout(() => setPaymentFeedback(null), 15000);
     }, 700);
+  };
+
+  const handleSearchGmailForTargetNumber = async () => {
+    const query = simTargetAccount.trim();
+    if (!query) {
+      setGmailLookupError(
+        lang === 'bn'
+          ? 'প্রথমে যে নাম্বারে টাকা পাঠাবেন সেটি লিখুন।'
+          : 'Enter the recipient number first.'
+      );
+      return;
+    }
+
+    setSearchingGmail(true);
+    setGmailLookupError(null);
+    try {
+      await ensureGmailAccessToken();
+      const lookup = await searchGmailReceiptsByNumber(query, user?.email);
+      setGmailLookupResult(lookup);
+      if (lookup.primaryEmail) {
+        setTargetRecipientGmail(lookup.primaryEmail);
+        const matchedContact = lookup.discoveredEmails.find((c) => c.email === lookup.primaryEmail);
+        if (matchedContact?.name) {
+          setTargetCustomerName(matchedContact.name);
+        }
+      }
+    } catch (err: any) {
+      setGmailLookupError(
+        err?.message ||
+          (lang === 'bn'
+            ? 'জিমেইল থেকে রসিদ খোঁজা যায়নি। উপরে Gmail দিয়ে সাইন ইন/রিকানেক্ট করুন।'
+            : 'Could not search Gmail. Please sign in or reconnect Gmail.')
+      );
+    } finally {
+      setSearchingGmail(false);
+    }
+  };
+
+  const handleSendReceiptToTargetGmail = (overrideRef?: string) => {
+    if (!onDispatchReceiptModal) return;
+    const email = targetRecipientGmail.trim();
+    if (!email) {
+      setGmailLookupError(
+        lang === 'bn'
+          ? 'রসিদ পাঠানোর জন্য প্রাপকের জিমেইল ঠিকানা দিন বা নাম্বার দিয়ে খুঁজে সিলেক্ট করুন।'
+          : 'Select or enter a recipient Gmail address first.'
+      );
+      return;
+    }
+
+    onDispatchReceiptModal({
+      recipientEmail: email,
+      customerName: targetCustomerName.trim() || `Account ${simTargetAccount}`,
+      amount: Math.round(simAmountUsd * 100),
+      currency: 'usd',
+      paymentIntentId: overrideRef || `PAY-${activePlatform.toUpperCase()}-${Date.now().toString().slice(-6)}`,
+      description: `${simMerchantName} · Recipient No: ${simTargetAccount} (৳${simAmountBdt.toLocaleString()} BDT)`,
+      paymentMethod: `${activePlatform.toUpperCase()} (${simTargetAccount})`,
+      status: 'succeeded',
+    });
   };
 
   const maskedCardNumber = `${card.cardNumber.slice(0, 4)} •••• •••• ${card.cardNumber.slice(-4)}`;
@@ -210,7 +308,7 @@ export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({ lang = 'bn' }) =
       {/* Toast Feedback */}
       {paymentFeedback && (
         <div
-          className={`border px-4 py-3 rounded-2xl text-xs font-semibold flex items-center justify-between shadow-2xl animate-in fade-in duration-200 ${
+          className={`border px-4 py-3 rounded-2xl text-xs font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xl animate-in fade-in duration-200 ${
             paymentFeedback.success
               ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-200'
               : 'bg-rose-950/90 border-rose-500/40 text-rose-200'
@@ -224,11 +322,27 @@ export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({ lang = 'bn' }) =
             )}
             <span>{paymentFeedback.msg}</span>
           </div>
-          {paymentFeedback.remaining !== undefined && (
-            <span className="text-[11px] font-mono bg-emerald-500/20 px-2 py-0.5 rounded-full border border-emerald-500/30 text-emerald-300 font-bold shrink-0">
-              New Balance: ${paymentFeedback.remaining.toFixed(2)}
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {paymentFeedback.success && onDispatchReceiptModal && targetRecipientGmail.trim() && (
+              <button
+                type="button"
+                onClick={() => handleSendReceiptToTargetGmail(paymentFeedback.referenceNo)}
+                className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-[11px] flex items-center gap-1.5 shadow-md cursor-pointer transition"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                <span>
+                  {lang === 'bn'
+                    ? `${targetRecipientGmail}-এ জিমেইল রসিদ পাঠান`
+                    : `Send Receipt to ${targetRecipientGmail}`}
+                </span>
+              </button>
+            )}
+            {paymentFeedback.remaining !== undefined && (
+              <span className="text-[11px] font-mono bg-emerald-500/20 px-2 py-0.5 rounded-full border border-emerald-500/30 text-emerald-300 font-bold shrink-0">
+                New Balance: ${paymentFeedback.remaining.toFixed(2)}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
@@ -656,20 +770,42 @@ export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({ lang = 'bn' }) =
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
                     {activePlatform === 'bkash' || activePlatform === 'nagad'
                       ? lang === 'bn'
-                        ? 'ওয়ালেট নাম্বার (Wallet Number)'
+                        ? 'যে নাম্বারে টাকা পাঠাবেন (Wallet Number)'
                         : 'bKash/Nagad Mobile Number'
                       : lang === 'bn'
-                      ? 'মার্চেন্ট / একাউন্ট রেফারেন্স'
-                      : 'Merchant Reference / ID'}
+                      ? 'মার্চেন্ট / একাউন্ট নাম্বার বা রেফারেন্স'
+                      : 'Merchant Reference / Number'}
                   </label>
-                  <input
-                    type="text"
-                    value={simTargetAccount}
-                    onChange={(e) => setSimTargetAccount(e.target.value)}
-                    required
-                    placeholder="e.g. 017XXXXXXXX"
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-sm text-white focus:outline-none font-mono"
-                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={simTargetAccount}
+                      onChange={(e) => setSimTargetAccount(e.target.value)}
+                      required
+                      placeholder="e.g. 017XXXXXXXX"
+                      className="flex-1 min-w-0 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-sm text-white focus:outline-none font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSearchGmailForTargetNumber}
+                      disabled={searchingGmail}
+                      title={
+                        lang === 'bn'
+                          ? 'এই নাম্বারের রসিদ ও প্রাপকের জিমেইল খুঁজুন'
+                          : 'Find Gmail receipt & email for this number'
+                      }
+                      className="px-3 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/35 border border-red-500/40 text-red-200 text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer transition disabled:opacity-50"
+                    >
+                      {searchingGmail ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-red-300" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5 text-red-300" />
+                      )}
+                      <span className="hidden sm:inline">
+                        {lang === 'bn' ? 'রসিদ ও জিমেইল খুঁজুন' : 'Find Gmail'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
 
                 <div>
@@ -685,6 +821,135 @@ export const VirtualCardTab: React.FC<VirtualCardTabProps> = ({ lang = 'bn' }) =
                   />
                 </div>
               </div>
+
+              {/* Gmail Lookup Results & Recipient Email Dispatch Box */}
+              {(gmailLookupError || gmailLookupResult || targetRecipientGmail) && (
+                <div className="bg-slate-950/90 border border-red-500/30 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-red-200">
+                      <Mail className="w-4 h-4 text-red-400 shrink-0" />
+                      <span>
+                        {lang === 'bn'
+                          ? `নাম্বার (${gmailLookupResult?.query || simTargetAccount}) অনুযায়ী Gmail রসিদ ও ইমেইল`
+                          : `Gmail Receipts & Email for ${gmailLookupResult?.query || simTargetAccount}`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGmailLookupResult(null);
+                        setGmailLookupError(null);
+                      }}
+                      className="text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {gmailLookupError && (
+                    <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-500/30 rounded-xl px-3 py-2 flex items-center gap-2">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+                      <span>{gmailLookupError}</span>
+                    </div>
+                  )}
+
+                  {gmailLookupResult && (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                        <span>
+                          {lang === 'bn'
+                            ? `মোট ${gmailLookupResult.matchedMessages.length}টি রসিদ/মেসেজ এবং ${gmailLookupResult.discoveredEmails.length}টি ইমেইল পাওয়া গেছে`
+                            : `Found ${gmailLookupResult.matchedMessages.length} receipt(s) and ${gmailLookupResult.discoveredEmails.length} email(s)`}
+                        </span>
+                      </div>
+
+                      {/* Discovered Email Chips */}
+                      {gmailLookupResult.discoveredEmails.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {gmailLookupResult.discoveredEmails.slice(0, 6).map((c) => (
+                            <button
+                              key={c.email}
+                              type="button"
+                              onClick={() => {
+                                setTargetRecipientGmail(c.email);
+                                if (c.name) setTargetCustomerName(c.name);
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition cursor-pointer flex items-center gap-1.5 ${
+                                targetRecipientGmail === c.email
+                                  ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200 font-bold'
+                                  : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-indigo-500/50'
+                              }`}
+                            >
+                              <span>{c.email}</span>
+                              {c.isCurrentUser && (
+                                <span className="text-[9px] text-slate-400">(আপনি)</span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Matched Receipts List */}
+                      {gmailLookupResult.matchedMessages.length > 0 ? (
+                        <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">
+                          {gmailLookupResult.matchedMessages.slice(0, 4).map((msg) => (
+                            <div
+                              key={msg.id}
+                              className="bg-slate-900/90 border border-slate-800 rounded-xl px-3 py-2 text-[11px] space-y-1"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-200 truncate">
+                                  {msg.subject}
+                                </span>
+                                {msg.detectedAmount && (
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                                    {msg.detectedAmount}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-slate-400 line-clamp-1">{msg.snippet}</p>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-amber-300">
+                          {lang === 'bn'
+                            ? 'এই নাম্বার সম্পর্কিত কোনো রসিদ জিমেইলে পাওয়া যায়নি। চাইলে নিচে প্রাপকের জিমেইল লিখে রসিদ পাঠাতে পারেন।'
+                            : 'No matching receipts found in Gmail for this number. You can manually enter a recipient Gmail below.'}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Selected / Editable Recipient Gmail + Direct Send Button */}
+                  <div className="flex flex-col sm:flex-row gap-2 pt-1 border-t border-slate-800/80">
+                    <input
+                      type="email"
+                      value={targetRecipientGmail}
+                      onChange={(e) => setTargetRecipientGmail(e.target.value)}
+                      placeholder={
+                        lang === 'bn'
+                          ? 'প্রাপকের জিমেইল ঠিকানা (যেমন: receiver@gmail.com)'
+                          : 'Recipient Gmail (e.g. receiver@gmail.com)'
+                      }
+                      className="flex-1 bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
+                    />
+                    {onDispatchReceiptModal && (
+                      <button
+                        type="button"
+                        onClick={() => handleSendReceiptToTargetGmail()}
+                        disabled={!targetRecipientGmail.trim()}
+                        className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-40 shrink-0"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>
+                          {lang === 'bn' ? 'ওই জিমেইলে পাঠান' : 'Send to this Gmail'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Amount dual input (USD & BDT) */}
               <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">

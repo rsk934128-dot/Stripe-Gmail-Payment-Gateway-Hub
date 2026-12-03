@@ -1,10 +1,40 @@
-import { getAccessToken } from '../firebase';
+import { getAccessToken, clearAccessToken } from '../firebase';
 import {
   getSavedReceiptTemplate,
   interpolateVariables,
   renderTemplateToHtml,
   ReceiptTemplate,
 } from './receiptTemplate';
+
+export class GmailAuthError extends Error {
+  code: 'GMAIL_TOKEN_MISSING' | 'GMAIL_TOKEN_EXPIRED';
+  constructor(message: string, code: 'GMAIL_TOKEN_MISSING' | 'GMAIL_TOKEN_EXPIRED' = 'GMAIL_TOKEN_MISSING') {
+    super(message);
+    this.name = 'GmailAuthError';
+    this.code = code;
+  }
+}
+
+async function requireGmailToken(): Promise<string> {
+  const token = await getAccessToken();
+  if (!token) {
+    throw new GmailAuthError(
+      'Gmail সেশন টোকেন নেই বা মেয়াদ শেষ হয়েছে। নিচের "Gmail পুনঃসংযোগ" বাটনে ক্লিক করে অনুমতি দিন।',
+      'GMAIL_TOKEN_MISSING'
+    );
+  }
+  return token;
+}
+
+function handleGmailUnauthorized(status: number) {
+  if (status === 401) {
+    clearAccessToken();
+    throw new GmailAuthError(
+      'Gmail এক্সেস টোকেনের মেয়াদ শেষ হয়েছে (401)। পুনরায় Google দিয়ে সাইন ইন করে সংযুক্ত করুন।',
+      'GMAIL_TOKEN_EXPIRED'
+    );
+  }
+}
 
 export interface GmailMessageSummary {
   id: string;
@@ -79,10 +109,7 @@ export function generateReceiptHtml(data: PaymentReceiptEmailData): string {
  * Sends a real payment receipt email using the Gmail REST API (users.messages.send)
  */
 export async function sendGmailReceipt(data: PaymentReceiptEmailData): Promise<{ id: string; threadId: string }> {
-  const token = await getAccessToken();
-  if (!token) {
-    throw new Error('Gmail API এক্সেস টোকেন পাওয়া যায়নি। অনুগ্রহ করে Google অ্যাকাউন্ট সাইন ইন করুন।');
-  }
+  const token = await requireGmailToken();
 
   const template = data.templateOverride || getSavedReceiptTemplate();
   const subject = data.customSubject
@@ -115,6 +142,7 @@ export async function sendGmailReceipt(data: PaymentReceiptEmailData): Promise<{
   });
 
   if (!response.ok) {
+    handleGmailUnauthorized(response.status);
     const errorJson = await response.json().catch(() => ({}));
     throw new Error(errorJson?.error?.message || `Gmail API ত্রুটি (${response.status})`);
   }
@@ -140,6 +168,7 @@ export async function listBillingEmails(autoApplyPaymentLabel: boolean = true): 
   });
 
   if (!res.ok) {
+    handleGmailUnauthorized(res.status);
     console.error('Failed to list Gmail messages:', res.statusText);
     return [];
   }
@@ -254,10 +283,7 @@ export interface StripeReceiptScanResult {
  * applies the 'Payments' label to these messages.
  */
 export async function autoOrganizeStripeReceipts(): Promise<StripeReceiptScanResult> {
-  const token = await getAccessToken();
-  if (!token) {
-    throw new Error('Gmail API এক্সেস টোকেন পাওয়া যায়নি।');
-  }
+  const token = await requireGmailToken();
 
   // 1. Ensure 'Payments' label exists
   const paymentsLabel = await ensurePaymentLabelExists();
@@ -270,6 +296,7 @@ export async function autoOrganizeStripeReceipts(): Promise<StripeReceiptScanRes
   });
 
   if (!res.ok) {
+    handleGmailUnauthorized(res.status);
     throw new Error('রসিদ অনুসন্ধান করতে ব্যর্থ হয়েছে');
   }
 
@@ -397,6 +424,7 @@ export async function listGmailLabels(): Promise<GmailLabel[]> {
   });
 
   if (!res.ok) {
+    handleGmailUnauthorized(res.status);
     console.error('Failed to list labels:', res.statusText);
     return [];
   }
@@ -410,10 +438,7 @@ export async function listGmailLabels(): Promise<GmailLabel[]> {
  * If the label already exists, it retrieves and returns it. Otherwise, it creates the label and returns the newly created label.
  */
 export async function ensurePaymentLabelExists(): Promise<GmailLabel & { created: boolean; label: GmailLabel }> {
-  const token = await getAccessToken();
-  if (!token) {
-    throw new Error('Gmail API এক্সেস টোকেন পাওয়া যায়নি। অনুগ্রহ করে Google অ্যাকাউন্টে সাইন ইন করুন।');
-  }
+  const token = await requireGmailToken();
 
   // 1. Check existing labels in user's Gmail
   const existingLabels = await listGmailLabels();
@@ -439,6 +464,7 @@ export async function ensurePaymentLabelExists(): Promise<GmailLabel & { created
   });
 
   if (!res.ok) {
+    handleGmailUnauthorized(res.status);
     const errorJson = await res.json().catch(() => ({}));
     throw new Error(errorJson?.error?.message || `'Payments' লেবেল তৈরি করতে ব্যর্থ হয়েছে (${res.status})`);
   }
@@ -456,10 +482,7 @@ export const createPaymentsLabel = ensurePaymentLabelExists;
  * Creates a generic label in user's Gmail inbox
  */
 export async function createGmailLabel(name: string = 'Payments'): Promise<GmailLabel> {
-  const token = await getAccessToken();
-  if (!token) {
-    throw new Error('Gmail API এক্সেস টোকেন পাওয়া যায়নি।');
-  }
+  const token = await requireGmailToken();
 
   const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/labels', {
     method: 'POST',
@@ -475,6 +498,7 @@ export async function createGmailLabel(name: string = 'Payments'): Promise<Gmail
   });
 
   if (!res.ok) {
+    handleGmailUnauthorized(res.status);
     const errorJson = await res.json().catch(() => ({}));
     throw new Error(errorJson?.error?.message || `লেবেল তৈরি করতে ব্যর্থ হয়েছে (${res.status})`);
   }
@@ -489,10 +513,7 @@ export async function applyLabelToMessages(
   messageIds: string[],
   labelId: string
 ): Promise<{ successCount: number; errors: string[] }> {
-  const token = await getAccessToken();
-  if (!token) {
-    throw new Error('Gmail API এক্সেস টোকেন পাওয়া যায়নি।');
-  }
+  const token = await requireGmailToken();
 
   let successCount = 0;
   const errors: string[] = [];
@@ -513,10 +534,14 @@ export async function applyLabelToMessages(
       if (res.ok) {
         successCount++;
       } else {
+        handleGmailUnauthorized(res.status);
         const errJson = await res.json().catch(() => ({}));
         errors.push(errJson?.error?.message || `Failed to modify message ${id}`);
       }
     } catch (err: any) {
+      if (err instanceof GmailAuthError) {
+        throw err;
+      }
       errors.push(err.message || `Error modifying message ${id}`);
     }
   }
@@ -528,8 +553,7 @@ export async function applyLabelToMessages(
  * Removes a label from a message
  */
 export async function removeLabelFromMessage(messageId: string, labelId: string): Promise<boolean> {
-  const token = await getAccessToken();
-  if (!token) return false;
+  const token = await requireGmailToken();
 
   const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${messageId}/modify`, {
     method: 'POST',
@@ -542,5 +566,335 @@ export async function removeLabelFromMessage(messageId: string, labelId: string)
     }),
   });
 
-  return res.ok;
+  if (!res.ok) {
+    handleGmailUnauthorized(res.status);
+    return false;
+  }
+
+  return true;
 }
+
+export interface DiscoveredGmailContact {
+  email: string;
+  name?: string;
+  source: 'header' | 'body';
+  isGmailDomain: boolean;
+  isCurrentUser: boolean;
+  occurrences: number;
+}
+
+export interface NumberReceiptMatch extends GmailMessageSummary {
+  matchedEmails: string[];
+  detectedAmount?: string;
+  bodyPreview?: string;
+}
+
+export interface NumberReceiptSearchResult {
+  query: string;
+  searchVariants: string[];
+  matchedMessages: NumberReceiptMatch[];
+  discoveredEmails: DiscoveredGmailContact[];
+  primaryEmail: string | null;
+}
+
+function decodeBase64UrlUtf8(encoded: string): string {
+  try {
+    const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const padded = normalized + '='.repeat(padLen);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    return '';
+  }
+}
+
+function extractTextFromGmailPayload(payload: any): string {
+  if (!payload) return '';
+  const chunks: string[] = [];
+
+  const walk = (part: any, preferPlainOnly: boolean) => {
+    if (!part) return;
+    const mime = (part.mimeType || '').toLowerCase();
+    if (part.body?.data) {
+      if (mime === 'text/plain' || (!preferPlainOnly && mime === 'text/html') || (!mime && !part.parts)) {
+        let decoded = decodeBase64UrlUtf8(part.body.data);
+        if (mime === 'text/html') {
+          decoded = decoded
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&');
+        }
+        if (decoded.trim()) {
+          chunks.push(decoded);
+        }
+      }
+    }
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) {
+        walk(child, preferPlainOnly);
+      }
+    }
+  };
+
+  walk(payload, true);
+  if (chunks.length === 0) {
+    walk(payload, false);
+  }
+
+  return chunks.join('\n').replace(/\s+/g, ' ').trim();
+}
+
+function buildNumberSearchVariants(rawInput: string): string[] {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return [];
+
+  const variants = new Set<string>([trimmed]);
+  const digitsOnly = trimmed.replace(/[^\d]/g, '');
+
+  // Handle Bangladesh/international phone numbers (e.g., 01712345678 / +8801712345678)
+  if (digitsOnly.length >= 8 && digitsOnly.length <= 15) {
+    variants.add(digitsOnly);
+    if (digitsOnly.startsWith('01') && digitsOnly.length === 11) {
+      variants.add(`88${digitsOnly}`);
+      variants.add(`+88${digitsOnly}`);
+      variants.add(digitsOnly.slice(1));
+    } else if (digitsOnly.startsWith('8801') && digitsOnly.length === 13) {
+      variants.add(digitsOnly.slice(2));
+      variants.add(`+${digitsOnly}`);
+      variants.add(digitsOnly.slice(3));
+    }
+  }
+
+  return Array.from(variants).filter(Boolean).slice(0, 4);
+}
+
+const AUTOMATED_SENDER_REGEX = /^(no-?reply|noreply|mailer-daemon|postmaster|notifications?|alerts?|support-noreply|donotreply)@/i;
+
+function extractEmailsFromHeaderOrText(
+  raw: string
+): Array<{ email: string; name?: string }> {
+  if (!raw) return [];
+  const results: Array<{ email: string; name?: string }> = [];
+
+  // Match "Display Name <email@domain.com>" first
+  const namedRegex = /"?([^"<>\n,]{1,64})"?\s*<\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s*>/g;
+  let match: RegExpExecArray | null;
+  const seen = new Set<string>();
+
+  while ((match = namedRegex.exec(raw)) !== null) {
+    const email = match[2].toLowerCase();
+    const name = match[1].trim().replace(/^["']|["']$/g, '');
+    if (!seen.has(email)) {
+      seen.add(email);
+      results.push({ email, name: name && !name.includes('@') ? name : undefined });
+    }
+  }
+
+  // Match any remaining plain email addresses
+  const plainRegex = /\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g;
+  while ((match = plainRegex.exec(raw)) !== null) {
+    const email = match[1].toLowerCase();
+    if (!seen.has(email)) {
+      seen.add(email);
+      results.push({ email });
+    }
+  }
+
+  return results;
+}
+
+function detectAmountFromText(text: string): string | undefined {
+  const match = text.match(/(?:৳|BDT|USD|\$|EUR|€|GBP|£|USDT)\s?\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s?(?:BDT|USD|USDT|TK|টাকা)/i);
+  return match ? match[0].trim() : undefined;
+}
+
+/**
+ * Searches the user's Gmail for receipts or messages containing a recipient number/wallet/reference
+ * and extracts candidate Gmail/email addresses associated with that number.
+ */
+export async function searchGmailReceiptsByNumber(
+  rawNumber: string,
+  currentUserEmail?: string | null
+): Promise<NumberReceiptSearchResult> {
+  const token = await requireGmailToken();
+  const cleanInput = rawNumber.trim();
+  if (!cleanInput) {
+    throw new Error('অনুসন্ধান করার জন্য প্রাপকের নাম্বার বা রেফারেন্স দিন।');
+  }
+
+  const searchVariants = buildNumberSearchVariants(cleanInput);
+  const orTerms = searchVariants
+    .map((v) => `"${v.replace(/"/g, '')}"`)
+    .join(' OR ');
+
+  // First try receipt/payment-scoped search, then fallback to all messages mentioning the number
+  const receiptScopedQuery = encodeURIComponent(`(${orTerms}) (receipt OR invoice OR payment OR transaction OR transfer OR bkash OR nagad OR usdt OR stripe OR রসিদ OR পেমেন্ট)`);
+  const broadQuery = encodeURIComponent(`(${orTerms})`);
+
+  const searchMessages = async (encodedQ: string): Promise<Array<{ id: string; threadId: string }>> => {
+    const res = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodedQ}&maxResults=12`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!res.ok) {
+      handleGmailUnauthorized(res.status);
+      return [];
+    }
+    const json = await res.json();
+    return Array.isArray(json.messages) ? json.messages : [];
+  };
+
+  let rawMessageList = await searchMessages(receiptScopedQuery);
+  if (rawMessageList.length === 0) {
+    rawMessageList = await searchMessages(broadQuery);
+  } else if (rawMessageList.length < 5) {
+    const broadList = await searchMessages(broadQuery);
+    const existingIds = new Set(rawMessageList.map((m) => m.id));
+    for (const item of broadList) {
+      if (!existingIds.has(item.id)) {
+        rawMessageList.push(item);
+      }
+    }
+  }
+
+  const normalizedSelf = (currentUserEmail || '').trim().toLowerCase();
+  const contactMap = new Map<string, DiscoveredGmailContact>();
+
+  const registerContact = (
+    entry: { email: string; name?: string },
+    source: 'header' | 'body'
+  ) => {
+    const email = entry.email.toLowerCase();
+    // Skip invalid/placeholder image extensions mistakenly matching domain regex
+    if (/\.(png|jpg|jpeg|gif|svg|webp|css|js)$/i.test(email)) return;
+
+    const existing = contactMap.get(email);
+    if (existing) {
+      existing.occurrences += 1;
+      if (!existing.name && entry.name) existing.name = entry.name;
+      if (source === 'body') existing.source = 'body';
+    } else {
+      contactMap.set(email, {
+        email,
+        name: entry.name,
+        source,
+        isGmailDomain: email.endsWith('@gmail.com') || email.endsWith('@googlemail.com'),
+        isCurrentUser: Boolean(normalizedSelf && email === normalizedSelf),
+        occurrences: 1,
+      });
+    }
+  };
+
+  const matchedMessages: NumberReceiptMatch[] = (
+    await Promise.all(
+      rawMessageList.slice(0, 10).map(async (msg) => {
+        try {
+          const itemRes = await fetch(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!itemRes.ok) {
+            handleGmailUnauthorized(itemRes.status);
+            return null;
+          }
+          const item = await itemRes.json();
+          const headers: Record<string, string> = {};
+          item.payload?.headers?.forEach((h: any) => {
+            headers[h.name.toLowerCase()] = h.value;
+          });
+
+          const subject = headers['subject'] || '(No Subject)';
+          const from = headers['from'] || '';
+          const to = headers['to'] || '';
+          const replyTo = headers['reply-to'] || '';
+          const cc = headers['cc'] || '';
+          const date = headers['date'] || '';
+          const snippet = item.snippet || '';
+          const bodyText = extractTextFromGmailPayload(item.payload);
+          const combinedText = `${subject} ${snippet} ${bodyText}`;
+
+          const headerEmails = [
+            ...extractEmailsFromHeaderOrText(to),
+            ...extractEmailsFromHeaderOrText(replyTo),
+            ...extractEmailsFromHeaderOrText(from),
+            ...extractEmailsFromHeaderOrText(cc),
+          ];
+          const bodyEmails = extractEmailsFromHeaderOrText(`${snippet} ${bodyText}`);
+
+          headerEmails.forEach((e) => registerContact(e, 'header'));
+          bodyEmails.forEach((e) => registerContact(e, 'body'));
+
+          const msgUniqueEmails = Array.from(
+            new Set([
+              ...headerEmails.map((e) => e.email),
+              ...bodyEmails.map((e) => e.email),
+            ])
+          ).filter((email) => email !== normalizedSelf);
+
+          const isStripe =
+            from.toLowerCase().includes('stripe.com') ||
+            subject.toLowerCase().includes('stripe') ||
+            Boolean(headers['x-stripe-account']);
+
+          const resultItem: NumberReceiptMatch = {
+            id: msg.id,
+            threadId: msg.threadId,
+            subject,
+            from: from || 'Unknown Sender',
+            to,
+            date,
+            snippet,
+            labelIds: item.labelIds || [],
+            isStripeReceipt: isStripe,
+            matchedEmails: msgUniqueEmails,
+            detectedAmount: detectAmountFromText(combinedText),
+            bodyPreview: bodyText ? bodyText.slice(0, 220) : snippet,
+          };
+          return resultItem;
+        } catch (err) {
+          if (err instanceof GmailAuthError) throw err;
+          return null;
+        }
+      })
+    )
+  ).filter((m): m is NumberReceiptMatch => m !== null);
+
+  // Rank discovered emails:
+  // 1. Non-current-user & non-automated
+  // 2. Gmail domain prioritized
+  // 3. Body/recipient mentions & higher frequency
+  const discoveredEmails = Array.from(contactMap.values()).sort((a, b) => {
+    const score = (c: DiscoveredGmailContact) => {
+      let s = 0;
+      if (!c.isCurrentUser) s += 100;
+      if (!AUTOMATED_SENDER_REGEX.test(c.email)) s += 50;
+      if (c.isGmailDomain) s += 30;
+      if (c.source === 'body') s += 10;
+      s += Math.min(c.occurrences, 10);
+      return s;
+    };
+    return score(b) - score(a);
+  });
+
+  const primaryCandidate =
+    discoveredEmails.find((c) => !c.isCurrentUser && !AUTOMATED_SENDER_REGEX.test(c.email)) ||
+    discoveredEmails.find((c) => !c.isCurrentUser) ||
+    discoveredEmails[0] ||
+    null;
+
+  return {
+    query: cleanInput,
+    searchVariants,
+    matchedMessages,
+    discoveredEmails,
+    primaryEmail: primaryCandidate ? primaryCandidate.email : null,
+  };
+}
+

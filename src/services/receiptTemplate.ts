@@ -1,4 +1,5 @@
 import { PaymentReceiptEmailData } from './gmail';
+import { formatStripeMinorAmount } from '../utils/currency';
 
 export interface ReceiptTemplate {
   subject: string;
@@ -157,7 +158,7 @@ export function resetReceiptTemplate(): ReceiptTemplate {
 export function interpolateVariables(templateStr: string, data: PaymentReceiptEmailData): string {
   if (!templateStr) return '';
 
-  const formattedAmount = (data.amount / (data.currency.toUpperCase() === 'JPY' ? 1 : 100)).toFixed(2);
+  const formattedAmount = formatStripeMinorAmount(data.amount, data.currency);
   const cur = data.currency.toUpperCase();
   const dateStr =
     data.date ||
@@ -196,7 +197,7 @@ export function renderTemplateToHtml(template: ReceiptTemplate, data: PaymentRec
   const interpolatedBody = interpolateVariables(template.messageBody, data);
   const interpolatedFooter = interpolateVariables(template.footerText, data);
 
-  const formattedAmount = (data.amount / (data.currency.toUpperCase() === 'JPY' ? 1 : 100)).toFixed(2);
+  const formattedAmount = formatStripeMinorAmount(data.amount, data.currency);
   const cur = data.currency.toUpperCase();
   const dateStr =
     data.date ||

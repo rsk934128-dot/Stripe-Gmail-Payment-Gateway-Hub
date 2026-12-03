@@ -6,6 +6,8 @@ import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import { createUsdtGatewayRouter } from './server-usdt.ts';
+import { createTrafficConnectorRouter, notifyTrafficCaptured } from './server-traffic.ts';
 
 dotenv.config();
 
@@ -60,10 +62,14 @@ function recordApiRateHit(count = 1) {
   }
 }
 
-// Track API requests in real time
+// Track Stripe API requests in real time (exclude passive status/FX polling)
 app.use('/api', (req, _res, next) => {
-  // Do not count rate-limit status polling to prevent artificial usage inflation
-  if (!req.path.startsWith('/rate-limit')) {
+  if (
+    !req.path.startsWith('/rate-limit') &&
+    !req.path.startsWith('/stripe-usage') &&
+    !req.path.startsWith('/exchange-rates') &&
+    !req.path.startsWith('/system-health')
+  ) {
     recordApiRateHit(1);
   }
   next();
@@ -544,7 +550,12 @@ function evaluateSystemBottlenecks() {
 
 // Intercept all /api requests and record event history
 app.use((req: any, res: Response, next) => {
-  if (!req.path.startsWith('/api') || req.path.startsWith('/api/event-logs') || req.path === '/api/health') {
+  if (
+    !req.path.startsWith('/api') ||
+    req.path.startsWith('/api/event-logs') ||
+    req.path.startsWith('/api/traffic-connector') ||
+    req.path === '/api/health'
+  ) {
     return next();
   }
 
@@ -583,6 +594,9 @@ app.use((req: any, res: Response, next) => {
     if (req.headers['content-type']) safeHeaders['content-type'] = String(req.headers['content-type']);
     if (req.headers['stripe-signature']) safeHeaders['stripe-signature'] = String(req.headers['stripe-signature']).substring(0, 24) + '...';
     if (req.headers['x-stripe-secret-key']) safeHeaders['x-stripe-secret-key'] = 'sk_***hidden***';
+    if (req.headers['x-gateway-api-key']) safeHeaders['x-gateway-api-key'] = 'gw_***hidden***';
+    if (req.headers['x-api-key']) safeHeaders['x-api-key'] = 'gw_***hidden***';
+    if (req.headers['authorization']) safeHeaders['authorization'] = 'Bearer ***hidden***';
 
     let sanitizedBody = req.body;
     if (sanitizedBody && typeof sanitizedBody === 'object') {
@@ -590,8 +604,18 @@ app.use((req: any, res: Response, next) => {
         sanitizedBody = JSON.parse(JSON.stringify(sanitizedBody));
         if (sanitizedBody.secretKey) sanitizedBody.secretKey = 'sk_***hidden***';
         if (sanitizedBody.key) sanitizedBody.key = 'sk_***hidden***';
+        if (sanitizedBody.apiKey) sanitizedBody.apiKey = 'gw_***hidden***';
       } catch {
         // preserve as is
+      }
+    }
+
+    let sanitizedResponse = capturedResponse;
+    if (sanitizedResponse && typeof sanitizedResponse === 'object' && sanitizedResponse.apiKey) {
+      try {
+        sanitizedResponse = { ...sanitizedResponse, apiKey: 'gw_***shown_once***' };
+      } catch {
+        // ignore
       }
     }
 
@@ -608,6 +632,8 @@ app.use((req: any, res: Response, next) => {
       determinedEventType = 'stripe.account.verify';
     } else if (req.path === '/api/ai-chat') {
       determinedEventType = 'ai.agent.tool_call';
+    } else if (req.path.startsWith('/api/v1/usdt')) {
+      determinedEventType = `usdt.gateway.${req.path.replace('/api/v1/usdt/', '').replace(/\//g, '.')}`;
     }
 
     const logEntry: ApiEventLog = {
@@ -623,7 +649,7 @@ app.use((req: any, res: Response, next) => {
       source: req.path === '/api/webhook' ? 'webhook' : 'api',
       requestBody: sanitizedBody,
       requestHeaders: safeHeaders,
-      responseBody: capturedResponse,
+      responseBody: sanitizedResponse,
       error: !isSuccess ? (capturedResponse?.error || capturedResponse?.message || `HTTP ${statusCode}`) : null,
     };
 
@@ -631,6 +657,7 @@ app.use((req: any, res: Response, next) => {
     if (apiEventLogs.length > 150) {
       apiEventLogs.length = 150;
     }
+    notifyTrafficCaptured(logEntry, req.get('host') || 'localhost:3000');
   });
 
   next();
@@ -981,8 +1008,202 @@ const handleVerifyKey = async (req: Request, res: Response) => {
 app.get('/api/verify-key', handleVerifyKey);
 app.post('/api/verify-key', handleVerifyKey);
 
-// --- Real-time Stripe API Rate Usage Monitor Endpoints ---
-function getRateLimitStatus(secretKey?: string) {
+// --- Real-time Stripe API Usage & Rate Limit Header Monitor ---
+interface CachedStripeProbe {
+  keyFingerprint: string;
+  timestampMs: number;
+  active: boolean;
+  headerSource: 'stripe_live_headers' | 'stripe_api_probe' | 'simulation' | 'error';
+  endpoint: string;
+  httpStatus: number;
+  latencyMs: number;
+  polledAt: string;
+  requestId: string | null;
+  stripeVersion: string | null;
+  rateLimitHeaderLimit: number | null;
+  rateLimitHeaderRemaining: number | null;
+  rateLimitHeaderReset: string | null;
+  retryAfter: string | null;
+  shouldRetry: string | null;
+  headers: Record<string, string>;
+  error: string | null;
+}
+
+let lastStripeProbe: CachedStripeProbe | null = null;
+
+function resolveActiveStripeSecretKey(secretKey?: string): string {
+  const candidate = (secretKey && secretKey.trim()) || process.env.STRIPE_SECRET_KEY || '';
+  return isRealStripeKey(candidate) ? candidate.trim() : '';
+}
+
+function parseOptionalInt(val: string | null | undefined): number | null {
+  if (!val) return null;
+  const n = parseInt(val, 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function probeStripeApiUsage(secretKey?: string, forceProbe = false): Promise<CachedStripeProbe> {
+  const activeKey = resolveActiveStripeSecretKey(secretKey);
+  const now = Date.now();
+  const keyFingerprint = activeKey ? `${activeKey.slice(0, 10)}...${activeKey.slice(-4)}` : 'simulation';
+
+  // Return cached probe if fresh (< 4s) and not forced
+  if (
+    !forceProbe &&
+    lastStripeProbe &&
+    lastStripeProbe.keyFingerprint === keyFingerprint &&
+    now - lastStripeProbe.timestampMs < 4000
+  ) {
+    return lastStripeProbe;
+  }
+
+  // Simulation telemetry when no real Stripe secret key is configured
+  if (!activeKey) {
+    const cutoffSec = now - 1000;
+    const usedSec = requestTimestamps.filter((t) => t >= cutoffSec).length;
+    const simLimit = 25;
+    const simRemaining = Math.max(0, simLimit - usedSec);
+    const resetEpoch = Math.ceil((now + 1000) / 1000);
+    const reqId = `req_sim_${Math.random().toString(36).substring(2, 12)}`;
+
+    const simProbe: CachedStripeProbe = {
+      keyFingerprint,
+      timestampMs: now,
+      active: false,
+      headerSource: 'simulation',
+      endpoint: 'GET https://api.stripe.com/v1/balance (Simulated)',
+      httpStatus: simRemaining === 0 ? 429 : 200,
+      latencyMs: 14,
+      polledAt: new Date(now).toISOString(),
+      requestId: reqId,
+      stripeVersion: '2025-02-24.acacia',
+      rateLimitHeaderLimit: simLimit,
+      rateLimitHeaderRemaining: simRemaining,
+      rateLimitHeaderReset: String(resetEpoch),
+      retryAfter: simRemaining === 0 ? '1' : null,
+      shouldRetry: simRemaining === 0 ? 'true' : 'false',
+      headers: {
+        'request-id': reqId,
+        'stripe-version': '2025-02-24.acacia',
+        'x-stripe-rate-limit-limit': String(simLimit),
+        'x-stripe-rate-limit-remaining': String(simRemaining),
+        'x-stripe-rate-limit-reset': String(resetEpoch),
+        'stripe-should-retry': simRemaining === 0 ? 'true' : 'false',
+        'content-type': 'application/json',
+        'x-telemetry-mode': 'sandbox-simulation',
+      },
+      error: null,
+    };
+    lastStripeProbe = simProbe;
+    return simProbe;
+  }
+
+  // Real Stripe API probe (lightweight balance endpoint)
+  const start = performance.now();
+  try {
+    recordApiRateHit(1);
+    const stripeRes = await fetch('https://api.stripe.com/v1/balance', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${activeKey}`,
+        'Stripe-Version': '2025-02-24.acacia',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    const interestingHeaderNames = [
+      'request-id',
+      'stripe-version',
+      'stripe-should-retry',
+      'x-stripe-rate-limit-limit',
+      'x-stripe-rate-limit-remaining',
+      'x-stripe-rate-limit-reset',
+      'ratelimit-limit',
+      'ratelimit-remaining',
+      'ratelimit-reset',
+      'retry-after',
+      'access-control-expose-headers',
+      'content-type',
+      'date',
+    ];
+
+    const capturedHeaders: Record<string, string> = {};
+    interestingHeaderNames.forEach((name) => {
+      const val = stripeRes.headers.get(name);
+      if (val !== null) {
+        capturedHeaders[name] = val;
+      }
+    });
+
+    const rateLimitHeaderLimit =
+      parseOptionalInt(capturedHeaders['x-stripe-rate-limit-limit']) ??
+      parseOptionalInt(capturedHeaders['ratelimit-limit']);
+    const rateLimitHeaderRemaining =
+      parseOptionalInt(capturedHeaders['x-stripe-rate-limit-remaining']) ??
+      parseOptionalInt(capturedHeaders['ratelimit-remaining']);
+    const rateLimitHeaderReset =
+      capturedHeaders['x-stripe-rate-limit-reset'] ??
+      capturedHeaders['ratelimit-reset'] ??
+      null;
+
+    let errMsg: string | null = null;
+    if (!stripeRes.ok) {
+      const errJson = await stripeRes.json().catch(() => null);
+      errMsg = errJson?.error?.message || `Stripe returned HTTP ${stripeRes.status}`;
+    }
+
+    const probeResult: CachedStripeProbe = {
+      keyFingerprint,
+      timestampMs: Date.now(),
+      active: true,
+      headerSource: rateLimitHeaderLimit !== null && rateLimitHeaderRemaining !== null
+        ? 'stripe_live_headers'
+        : 'stripe_api_probe',
+      endpoint: 'GET https://api.stripe.com/v1/balance',
+      httpStatus: stripeRes.status,
+      latencyMs,
+      polledAt: new Date().toISOString(),
+      requestId: capturedHeaders['request-id'] || null,
+      stripeVersion: capturedHeaders['stripe-version'] || '2025-02-24.acacia',
+      rateLimitHeaderLimit,
+      rateLimitHeaderRemaining,
+      rateLimitHeaderReset,
+      retryAfter: capturedHeaders['retry-after'] || null,
+      shouldRetry: capturedHeaders['stripe-should-retry'] || null,
+      headers: capturedHeaders,
+      error: errMsg,
+    };
+
+    lastStripeProbe = probeResult;
+    return probeResult;
+  } catch (err: any) {
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    const failedProbe: CachedStripeProbe = {
+      keyFingerprint,
+      timestampMs: Date.now(),
+      active: true,
+      headerSource: 'error',
+      endpoint: 'GET https://api.stripe.com/v1/balance',
+      httpStatus: 0,
+      latencyMs,
+      polledAt: new Date().toISOString(),
+      requestId: null,
+      stripeVersion: null,
+      rateLimitHeaderLimit: null,
+      rateLimitHeaderRemaining: null,
+      rateLimitHeaderReset: null,
+      retryAfter: null,
+      shouldRetry: null,
+      headers: {},
+      error: err?.message || 'Unable to reach Stripe API',
+    };
+    lastStripeProbe = failedProbe;
+    return failedProbe;
+  }
+}
+
+function getRateLimitStatus(secretKey?: string, stripeProbe?: CachedStripeProbe | null) {
   const now = Date.now();
   const cutoffHour = now - 3600000;
   while (requestTimestamps.length > 0 && requestTimestamps[0] < cutoffHour) {
@@ -990,32 +1211,45 @@ function getRateLimitStatus(secretKey?: string) {
   }
 
   const cutoffSec = now - 1000;
-  const currentPerSecond = requestTimestamps.filter((t) => t >= cutoffSec).length;
+  let currentPerSecond = requestTimestamps.filter((t) => t >= cutoffSec).length;
 
   const cutoffMin = now - 60000;
   const currentPerMinute = requestTimestamps.filter((t) => t >= cutoffMin).length;
 
   const hourlyUsage = requestTimestamps.length;
 
-  const isLive = Boolean(
-    (secretKey && secretKey.startsWith('sk_live_')) ||
-    (process.env.STRIPE_SECRET_KEY && process.env.STRIPE_SECRET_KEY.startsWith('sk_live_'))
-  );
-  const limitPerSecond = isLive ? 100 : 25; // Stripe defaults: 25 req/s (test mode), 100 req/s (live mode)
+  const activeKey = resolveActiveStripeSecretKey(secretKey);
+  const isLive = Boolean(activeKey.startsWith('sk_live_') || activeKey.startsWith('rk_live_'));
+  let limitPerSecond = isLive ? 100 : 25; // Stripe defaults: 25 req/s (test mode), 100 req/s (live mode)
   const limitPerMinute = isLive ? 6000 : 1500;
 
-  const rateUsagePercentSec = Math.min(100, Math.round((currentPerSecond / limitPerSecond) * 100));
-  const rateUsagePercentMin = Math.min(100, Math.round((currentPerMinute / limitPerMinute) * 100));
+  let requestsRemainingPerSecond = Math.max(0, limitPerSecond - currentPerSecond);
+
+  // If live Stripe response included explicit rate-limit headers, align per-second quota with them
+  if (
+    stripeProbe &&
+    stripeProbe.headerSource === 'stripe_live_headers' &&
+    typeof stripeProbe.rateLimitHeaderLimit === 'number' &&
+    typeof stripeProbe.rateLimitHeaderRemaining === 'number'
+  ) {
+    limitPerSecond = stripeProbe.rateLimitHeaderLimit;
+    requestsRemainingPerSecond = Math.max(0, stripeProbe.rateLimitHeaderRemaining);
+    currentPerSecond = Math.max(currentPerSecond, limitPerSecond - requestsRemainingPerSecond);
+  }
+
+  const requestsRemainingPerMinute = Math.max(0, limitPerMinute - currentPerMinute);
+  const rateUsagePercentSec = Math.min(100, Math.round((currentPerSecond / Math.max(1, limitPerSecond)) * 100));
+  const rateUsagePercentMin = Math.min(100, Math.round((currentPerMinute / Math.max(1, limitPerMinute)) * 100));
 
   let status: 'healthy' | 'elevated' | 'critical' | 'throttled' = 'healthy';
-  let statusMessage = 'Optimal testing capacity. Normal throughput.';
+  let statusMessage = 'Optimal API capacity. Normal request velocity.';
 
-  if (rateUsagePercentSec >= 100 || rateUsagePercentMin >= 100) {
+  if (stripeProbe?.httpStatus === 429 || rateUsagePercentSec >= 100 || rateUsagePercentMin >= 100) {
     status = 'throttled';
-    statusMessage = 'Rate limit reached (HTTP 429 Throttle Warning). Auto-pacing active to protect testing.';
+    statusMessage = 'Rate limit reached (HTTP 429 Throttle Warning). Auto-pacing active to protect production.';
   } else if (rateUsagePercentSec >= 80 || rateUsagePercentMin >= 80) {
     status = 'critical';
-    statusMessage = 'High volume burst detected. Approaching Stripe rate limit threshold.';
+    statusMessage = 'High volume burst detected. Approaching Stripe API rate limit threshold.';
   } else if (rateUsagePercentSec >= 40 || rateUsagePercentMin >= 40) {
     status = 'elevated';
     statusMessage = 'Moderate API request velocity. Safe for ongoing operations.';
@@ -1043,8 +1277,10 @@ function getRateLimitStatus(secretKey?: string) {
     success: true,
     currentPerSecond,
     limitPerSecond,
+    requestsRemainingPerSecond,
     currentPerMinute,
     limitPerMinute,
+    requestsRemainingPerMinute,
     hourlyUsage,
     totalRequestsTracked: totalRequestsCounter,
     rateUsagePercentSec,
@@ -1056,24 +1292,37 @@ function getRateLimitStatus(secretKey?: string) {
     isLiveMode: isLive,
     safetyGuardActive,
     recentHistory,
+    stripeProbe: stripeProbe || lastStripeProbe || undefined,
     lastUpdated: new Date().toISOString(),
   };
 }
 
-app.get('/api/rate-limit-status', (req: Request, res: Response) => {
+app.get('/api/rate-limit-status', async (req: Request, res: Response) => {
   const customKey = (req.headers['x-stripe-secret-key'] as string) || '';
-  return res.json(getRateLimitStatus(customKey));
+  const shouldProbe = req.query.probe === 'true' || req.query.probe === '1';
+  const forceProbe = req.query.force === 'true' || req.query.force === '1';
+
+  const probe = shouldProbe ? await probeStripeApiUsage(customKey, forceProbe) : await probeStripeApiUsage(customKey, false);
+  return res.json(getRateLimitStatus(customKey, probe));
 });
 
-app.post('/api/rate-limit/test-burst', (req: Request, res: Response) => {
+app.post('/api/stripe-usage/probe', async (req: Request, res: Response) => {
+  const customKey = (req.headers['x-stripe-secret-key'] as string) || '';
+  const probe = await probeStripeApiUsage(customKey, true);
+  return res.json(getRateLimitStatus(customKey, probe));
+});
+
+app.post('/api/rate-limit/test-burst', async (req: Request, res: Response) => {
+  const customKey = (req.headers['x-stripe-secret-key'] as string) || '';
   const { burstCount = 5 } = req.body;
   const count = Math.min(25, Math.max(1, Number(burstCount) || 5));
   recordApiRateHit(count);
+  const probe = await probeStripeApiUsage(customKey, true);
   return res.json({
     success: true,
     burstCount: count,
     message: `Dispatched test burst of ${count} requests to verify real-time rate usage monitor.`,
-    status: getRateLimitStatus(),
+    status: getRateLimitStatus(customKey, probe),
   });
 });
 
@@ -1092,14 +1341,122 @@ app.post('/api/rate-limit/toggle-guard', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/rate-limit/reset', (_req: Request, res: Response) => {
+app.post('/api/rate-limit/reset', async (req: Request, res: Response) => {
+  const customKey = (req.headers['x-stripe-secret-key'] as string) || '';
   requestTimestamps.length = 0;
+  lastStripeProbe = null;
+  const probe = await probeStripeApiUsage(customKey, false);
   return res.json({
     success: true,
     message: 'Rate usage monitor history cleared.',
-    status: getRateLimitStatus(),
+    status: getRateLimitStatus(customKey, probe),
   });
 });
+
+// --- Real-Time Foreign Exchange (FX) Rates Endpoint ---
+const BASELINE_USD_RATES: Record<string, number> = {
+  USD: 1,
+  EUR: 0.921,
+  GBP: 0.789,
+  BDT: 119.5,
+  JPY: 154.2,
+  INR: 84.35,
+  CAD: 1.392,
+  AUD: 1.531,
+  SGD: 1.341,
+  CHF: 0.882,
+  AED: 3.6725,
+  KRW: 1388,
+};
+
+interface CachedFxPayload {
+  usdRates: Record<string, number>;
+  fetchedAtMs: number;
+  fetchedAt: string;
+  nextUpdateUtc?: string;
+}
+
+let fxCache: CachedFxPayload | null = null;
+const FX_CACHE_TTL_MS = 15 * 60 * 1000;
+
+function rebaseRates(usdRates: Record<string, number>, baseCurrency: string): Record<string, number> {
+  const baseUpper = (baseCurrency || 'USD').toUpperCase();
+  const baseRate = usdRates[baseUpper] || 1;
+  const rebased: Record<string, number> = {};
+  for (const [code, rateFromUsd] of Object.entries(usdRates)) {
+    rebased[code] = Math.round((rateFromUsd / baseRate) * 1000000) / 1000000;
+  }
+  rebased[baseUpper] = 1;
+  return rebased;
+}
+
+app.get('/api/exchange-rates', async (req: Request, res: Response) => {
+  const base = String(req.query.base || 'USD').toUpperCase();
+  const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
+  const now = Date.now();
+
+  if (!forceRefresh && fxCache && now - fxCache.fetchedAtMs < FX_CACHE_TTL_MS) {
+    return res.json({
+      success: true,
+      base,
+      rates: rebaseRates(fxCache.usdRates, base),
+      source: 'cached',
+      fetchedAt: fxCache.fetchedAt,
+      nextUpdateUtc: fxCache.nextUpdateUtc,
+    });
+  }
+
+  try {
+    const fxRes = await fetch('https://open.er-api.com/v6/latest/USD', {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (fxRes.ok) {
+      const fxJson = await fxRes.json();
+      if (fxJson && fxJson.result === 'success' && fxJson.rates) {
+        const mergedRates: Record<string, number> = { ...BASELINE_USD_RATES };
+        for (const key of Object.keys(BASELINE_USD_RATES)) {
+          if (typeof fxJson.rates[key] === 'number' && fxJson.rates[key] > 0) {
+            mergedRates[key] = fxJson.rates[key];
+          }
+        }
+        // Also retain additional global codes from live feed
+        for (const [k, v] of Object.entries(fxJson.rates)) {
+          if (typeof v === 'number' && v > 0 && !(k in mergedRates)) {
+            mergedRates[k] = v;
+          }
+        }
+
+        fxCache = {
+          usdRates: mergedRates,
+          fetchedAtMs: now,
+          fetchedAt: new Date(now).toISOString(),
+          nextUpdateUtc: fxJson.time_next_update_utc,
+        };
+
+        return res.json({
+          success: true,
+          base,
+          rates: rebaseRates(mergedRates, base),
+          source: 'live_api',
+          fetchedAt: fxCache.fetchedAt,
+          nextUpdateUtc: fxCache.nextUpdateUtc,
+        });
+      }
+    }
+  } catch (_err) {
+    // Graceful fallback below if external FX API is unreachable
+  }
+
+  const fallbackRates = fxCache ? fxCache.usdRates : BASELINE_USD_RATES;
+  return res.json({
+    success: true,
+    base,
+    rates: rebaseRates(fallbackRates, base),
+    source: fxCache ? 'cached' : 'fallback',
+    fetchedAt: fxCache ? fxCache.fetchedAt : new Date(now).toISOString(),
+  });
+});
+
 
 
 // 3. Create Payment Intent
@@ -2080,6 +2437,7 @@ app.post('/api/payment-intents/record', (req: Request, res: Response) => {
   const {
     id,
     amount,
+    amountRaw,
     currency = 'USD',
     status = 'succeeded',
     customerEmail,
@@ -2095,13 +2453,24 @@ app.post('/api/payment-intents/record', (req: Request, res: Response) => {
   const isSuccess = status === 'succeeded';
   const isFailed = status === 'requires_payment_method' || status === 'canceled' || status === 'failed' || Boolean(lastPaymentError);
 
-  const numAmount = typeof amount === 'number' ? amount : parseFloat(String(amount)) || 10;
-  const normalizedAmount = numAmount > 100 ? numAmount / 100 : numAmount;
+  const curLower = String(currency).toLowerCase();
+  const isZeroDecimal = ['jpy', 'krw', 'vnd', 'clp', 'pyg', 'rwf', 'ugx', 'xaf', 'xof', 'bif', 'djf', 'gnf', 'isk', 'kmf', 'mga', 'vuv', 'xpf'].includes(curLower);
+
+  const parsedAmount = typeof amount === 'number' ? amount : parseFloat(String(amount)) || 10;
+  const parsedRaw = typeof amountRaw === 'number' && Number.isFinite(amountRaw) ? Math.round(amountRaw) : null;
+
+  const normalizedAmount = parsedRaw !== null
+    ? (isZeroDecimal ? parsedRaw : parsedRaw / 100)
+    : parsedAmount;
+
+  const computedRaw = parsedRaw !== null
+    ? parsedRaw
+    : (isZeroDecimal ? Math.round(normalizedAmount) : Math.round(normalizedAmount * 100));
 
   const newRecord: StoredPaymentIntentItem = {
     id: id || `pi_sim_${Math.random().toString(36).substring(2, 11)}`,
     amount: normalizedAmount,
-    amountRaw: Math.round(normalizedAmount * 100),
+    amountRaw: computedRaw,
     currency: String(currency).toUpperCase(),
     status: isSuccess ? 'succeeded' : (status === 'failed' ? 'requires_payment_method' : status),
     isSuccess,
@@ -2310,6 +2679,55 @@ self.addEventListener('activate', (e) => {
 });
 
 // -----------------------------------------------------------------------------
+// Custom Payment Gateway API & Real On-Chain USDT Router
+// -----------------------------------------------------------------------------
+app.use(
+  '/api',
+  createUsdtGatewayRouter({
+    onVerifiedUsdtPayment: (payment) => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const record: StoredPaymentIntentItem = {
+        id: payment.invoiceId,
+        amount: payment.amountUsdt,
+        amountRaw: Math.round(payment.amountUsdt * 100),
+        currency: 'USDT',
+        status: 'succeeded',
+        isSuccess: true,
+        isFailed: false,
+        created: nowSec,
+        createdAt: new Date().toISOString(),
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        dateFormatted: new Date().toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }),
+        customerEmail: payment.customerEmail || 'crypto-payer@onchain.usdt',
+        customerName: payment.fromAddress ? `${payment.fromAddress.slice(0, 8)}...` : 'On-Chain USDT Sender',
+        paymentMethodType: `usdt_${payment.network}`,
+        cardBrand: payment.network,
+        cardLast4: payment.txHash.slice(-4),
+        description: `${payment.description} (Tx: ${payment.txHash.slice(0, 12)}...)`,
+        receiptUrl: payment.explorerUrl,
+        livemode: !payment.network.includes('testnet') && !payment.network.includes('sepolia'),
+      };
+      sessionPaymentIntents.unshift(record);
+      if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
+    },
+  })
+);
+
+// -----------------------------------------------------------------------------
+// Akto Traffic Connector & API Inventory Discovery Router
+// -----------------------------------------------------------------------------
+app.use(
+  '/api',
+  createTrafficConnectorRouter({
+    getEventLogs: () => apiEventLogs,
+    clearEventLogs: () => {
+      apiEventLogs.length = 0;
+    },
+    getEndpointMetrics: () => endpointMetrics,
+  })
+);
+
+// -----------------------------------------------------------------------------
 // Centralized Client Error Logging Endpoints
 // -----------------------------------------------------------------------------
 app.post('/api/client-errors', (req: Request, res: Response) => {
@@ -2440,6 +2858,8 @@ app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
   // Sanitize headers to avoid logging sensitive API keys
   const safeHeaders: Record<string, any> = { ...req.headers };
   if (safeHeaders['x-stripe-secret-key']) safeHeaders['x-stripe-secret-key'] = 'sk_***hidden***';
+  if (safeHeaders['x-gateway-api-key']) safeHeaders['x-gateway-api-key'] = 'gw_***hidden***';
+  if (safeHeaders['x-api-key']) safeHeaders['x-api-key'] = 'gw_***hidden***';
   if (safeHeaders['authorization']) safeHeaders['authorization'] = 'Bearer ***hidden***';
   if (safeHeaders['cookie']) safeHeaders['cookie'] = '***hidden***';
 

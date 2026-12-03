@@ -1,21 +1,2141 @@
 // server.ts
-import express2 from "express";
-import path2 from "path";
-import fs from "fs";
+import express4 from "express";
+import path3 from "path";
+import fs2 from "fs";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // server-api.ts
-import express from "express";
+import express3 from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
 import cors from "cors";
-import path from "path";
+import path2 from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, Type } from "@google/genai";
+
+// server-usdt.ts
+import express from "express";
+import crypto from "crypto";
+import fs from "fs";
+import os from "os";
+import path from "path";
+var USDT_NETWORKS = [
+  {
+    id: "tron-trc20",
+    name: "TRON (TRC-20)",
+    shortName: "TRC-20",
+    family: "tron",
+    tokenSymbol: "USDT",
+    contractAddress: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+    decimals: 6,
+    isTestnet: false,
+    nativeSymbol: "TRX",
+    rpcUrls: ["https://api.trongrid.io", "https://apilist.tronscanapi.com"],
+    explorerTxBase: "https://tronscan.org/#/transaction/",
+    explorerAddressBase: "https://tronscan.org/#/address/"
+  },
+  {
+    id: "bsc-bep20",
+    name: "BNB Smart Chain (BEP-20)",
+    shortName: "BEP-20",
+    family: "evm",
+    tokenSymbol: "USDT",
+    contractAddress: "0x55d398326f99059fF775485246999027B3197955",
+    decimals: 18,
+    chainId: 56,
+    isTestnet: false,
+    nativeSymbol: "BNB",
+    rpcUrls: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
+    explorerTxBase: "https://bscscan.com/tx/",
+    explorerAddressBase: "https://bscscan.com/address/"
+  },
+  {
+    id: "eth-erc20",
+    name: "Ethereum Mainnet (ERC-20)",
+    shortName: "ERC-20",
+    family: "evm",
+    tokenSymbol: "USDT",
+    contractAddress: "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+    decimals: 6,
+    chainId: 1,
+    isTestnet: false,
+    nativeSymbol: "ETH",
+    rpcUrls: ["https://ethereum-rpc.publicnode.com", "https://cloudflare-eth.com"],
+    explorerTxBase: "https://etherscan.io/tx/",
+    explorerAddressBase: "https://etherscan.io/address/"
+  },
+  {
+    id: "polygon-pos",
+    name: "Polygon PoS (USDT)",
+    shortName: "Polygon",
+    family: "evm",
+    tokenSymbol: "USDT",
+    contractAddress: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+    decimals: 6,
+    chainId: 137,
+    isTestnet: false,
+    nativeSymbol: "POL",
+    rpcUrls: ["https://polygon-bor-rpc.publicnode.com", "https://polygon-rpc.com"],
+    explorerTxBase: "https://polygonscan.com/tx/",
+    explorerAddressBase: "https://polygonscan.com/address/"
+  },
+  {
+    id: "arbitrum-one",
+    name: "Arbitrum One (USDT)",
+    shortName: "Arbitrum",
+    family: "evm",
+    tokenSymbol: "USDT",
+    contractAddress: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+    decimals: 6,
+    chainId: 42161,
+    isTestnet: false,
+    nativeSymbol: "ETH",
+    rpcUrls: ["https://arbitrum-one-rpc.publicnode.com"],
+    explorerTxBase: "https://arbiscan.io/tx/",
+    explorerAddressBase: "https://arbiscan.io/address/"
+  },
+  {
+    id: "bsc-testnet",
+    name: "BSC Testnet (Test USDT)",
+    shortName: "BSC Testnet",
+    family: "evm",
+    tokenSymbol: "USDT (Testnet)",
+    contractAddress: "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd",
+    decimals: 18,
+    chainId: 97,
+    isTestnet: true,
+    nativeSymbol: "tBNB",
+    rpcUrls: ["https://bsc-testnet-rpc.publicnode.com"],
+    explorerTxBase: "https://testnet.bscscan.com/tx/",
+    explorerAddressBase: "https://testnet.bscscan.com/address/"
+  },
+  {
+    id: "eth-sepolia",
+    name: "Ethereum Sepolia (Testnet)",
+    shortName: "Sepolia",
+    family: "evm",
+    tokenSymbol: "USDT (Sepolia)",
+    contractAddress: "0xaA8E23Fb1079EA71e0a56F48a2aA51851D8433D0",
+    decimals: 6,
+    chainId: 11155111,
+    isTestnet: true,
+    nativeSymbol: "SepoliaETH",
+    rpcUrls: ["https://ethereum-sepolia-rpc.publicnode.com"],
+    explorerTxBase: "https://sepolia.etherscan.io/tx/",
+    explorerAddressBase: "https://sepolia.etherscan.io/address/"
+  }
+];
+var REGISTRY_FILE_PATH = path.join(os.tmpdir(), "usdt-gateway-registry.json");
+var gatewayKeys = [];
+var usdtInvoices = [];
+var webhookSecretFallback = crypto.randomBytes(32).toString("hex");
+var merchantWalletConfig = {
+  tronAddress: "",
+  evmAddress: "",
+  defaultWebhookUrl: ""
+};
+function loadPersistedRegistry() {
+  try {
+    if (!fs.existsSync(REGISTRY_FILE_PATH)) return;
+    const raw = fs.readFileSync(REGISTRY_FILE_PATH, "utf8");
+    if (!raw.trim()) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.keys)) {
+      gatewayKeys.length = 0;
+      for (const item of parsed.keys.slice(0, 25)) {
+        if (item && typeof item.id === "string" && typeof item.keyHash === "string" && /^[0-9a-f]{64}$/i.test(item.keyHash)) {
+          gatewayKeys.push({
+            id: item.id,
+            name: String(item.name || "Custom Gateway Key"),
+            mode: item.mode === "test" ? "test" : "live",
+            maskedKey: String(item.maskedKey || "gw_****"),
+            keyHash: item.keyHash,
+            createdAt: String(item.createdAt || (/* @__PURE__ */ new Date()).toISOString()),
+            lastUsedAt: item.lastUsedAt || null,
+            requestCount: Number(item.requestCount) || 0
+          });
+        }
+      }
+    }
+    if (parsed.wallets && typeof parsed.wallets === "object") {
+      merchantWalletConfig.tronAddress = String(parsed.wallets.tronAddress || "");
+      merchantWalletConfig.evmAddress = String(parsed.wallets.evmAddress || "");
+      merchantWalletConfig.defaultWebhookUrl = String(parsed.wallets.defaultWebhookUrl || "");
+    }
+    if (Array.isArray(parsed.invoices)) {
+      usdtInvoices.length = 0;
+      for (const inv of parsed.invoices.slice(0, 100)) {
+        if (inv && typeof inv.id === "string") {
+          usdtInvoices.push(inv);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Unable to load persisted USDT gateway registry:", err?.message || err);
+  }
+}
+var lastPersistUsageMs = 0;
+function persistRegistry(force = true) {
+  const now = Date.now();
+  if (!force && now - lastPersistUsageMs < 3e3) return;
+  lastPersistUsageMs = now;
+  try {
+    const payload = {
+      keys: gatewayKeys.slice(0, 25),
+      wallets: merchantWalletConfig,
+      invoices: usdtInvoices.slice(0, 100)
+    };
+    fs.writeFileSync(REGISTRY_FILE_PATH, JSON.stringify(payload, null, 2), { mode: 384 });
+  } catch (err) {
+    console.warn("Unable to persist USDT gateway registry:", err?.message || err);
+  }
+}
+loadPersistedRegistry();
+var ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+var TRON_ADDR_REGEX = /^T[1-9A-HJ-NP-Za-km-z]{33}$/;
+var EVM_ADDR_REGEX = /^0x[0-9a-fA-F]{40}$/;
+var TX_HASH_REGEX = /^(0x)?[0-9a-fA-F]{64}$/;
+function sha256Hex(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+function timingSafeHexEqual(hexA, hexB) {
+  if (hexA.length !== hexB.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(hexA, "hex"), Buffer.from(hexB, "hex"));
+}
+function maskApiKey(raw) {
+  if (raw.length <= 14) return `${raw.slice(0, 4)}***${raw.slice(-2)}`;
+  return `${raw.slice(0, 11)}\u2022\u2022\u2022\u2022${raw.slice(-4)}`;
+}
+function getNetworkConfig(networkId) {
+  return USDT_NETWORKS.find((n) => n.id === networkId);
+}
+function formatTokenUnits(rawBigInt, decimals) {
+  const divisor = 10n ** BigInt(decimals);
+  const whole = rawBigInt / divisor;
+  const frac = rawBigInt % divisor;
+  const fracStr = frac.toString().padStart(decimals, "0").slice(0, 6);
+  const num = Number(`${whole.toString()}.${fracStr}`);
+  return Math.round(num * 1e6) / 1e6;
+}
+function normalizeWalletInput(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  if (TRON_ADDR_REGEX.test(trimmed)) return trimmed;
+  if (EVM_ADDR_REGEX.test(trimmed)) return trimmed;
+  const evmMatch = trimmed.match(/\b0x[0-9a-fA-F]{40}\b/);
+  const tronMatch = trimmed.match(/\bT[1-9A-HJ-NP-Za-km-z]{33}\b/);
+  if (evmMatch && !tronMatch) return evmMatch[0];
+  if (tronMatch && !evmMatch) return tronMatch[0];
+  if (tronMatch && (trimmed.includes("tron") || trimmed.includes(":"))) return tronMatch[0];
+  if (evmMatch && (trimmed.includes("scan") || trimmed.includes("http") || trimmed.includes(":"))) return evmMatch[0];
+  return trimmed;
+}
+function isValidAddressForNetwork(address, network) {
+  if (!address || typeof address !== "string") return false;
+  const trimmed = address.trim();
+  if (network.family === "tron") return TRON_ADDR_REGEX.test(trimmed);
+  return EVM_ADDR_REGEX.test(trimmed);
+}
+function validateSafePublicWebhookUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return { valid: false, reason: "Empty URL" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { valid: false, reason: "Invalid URL format" };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { valid: false, reason: "Only http/https webhook URLs are allowed" };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host === "[::1]" || host.endsWith(".local") || host.endsWith(".internal") || host.startsWith("169.254.") || host.startsWith("10.") || host.startsWith("192.168.") || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) {
+    return { valid: false, reason: "Private, loopback, or metadata IP hosts are blocked" };
+  }
+  return { valid: true, parsed };
+}
+async function evmRpcCall(rpcUrls, method, params) {
+  let lastError = null;
+  for (const rpcUrl of rpcUrls) {
+    try {
+      const response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: Date.now(),
+          method,
+          params
+        }),
+        signal: AbortSignal.timeout(7e3)
+      });
+      if (!response.ok) {
+        lastError = new Error(`RPC HTTP ${response.status}`);
+        continue;
+      }
+      const json = await response.json();
+      if (json.error) {
+        lastError = new Error(json.error.message || "RPC returned error");
+        continue;
+      }
+      return json.result;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error("All blockchain RPC nodes timed out");
+}
+async function fetchRealUsdtBalance(network, address) {
+  const trimmed = address.trim();
+  if (network.family === "tron") {
+    try {
+      const res = await fetch(`https://apilist.tronscanapi.com/api/accountv2?address=${encodeURIComponent(trimmed)}`, {
+        signal: AbortSignal.timeout(7e3)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const trxSun2 = BigInt(String(data.balance || 0));
+        const nativeBalance = formatTokenUnits(trxSun2, 6);
+        let usdtBalance = 0;
+        const trc20List = Array.isArray(data.trc20token_balances) ? data.trc20token_balances : [];
+        const usdtToken = trc20List.find((t) => t.tokenId === network.contractAddress);
+        if (usdtToken && usdtToken.balance) {
+          usdtBalance = formatTokenUnits(BigInt(String(usdtToken.balance)), network.decimals);
+        }
+        return {
+          usdtBalance,
+          nativeBalance,
+          nativeSymbol: network.nativeSymbol,
+          source: "tronscan_api"
+        };
+      }
+    } catch (_e) {
+    }
+    const tgRes = await fetch(`https://api.trongrid.io/v1/accounts/${encodeURIComponent(trimmed)}`, {
+      signal: AbortSignal.timeout(7e3)
+    });
+    if (!tgRes.ok) {
+      throw new Error(`TronGrid API HTTP ${tgRes.status}`);
+    }
+    const tgJson = await tgRes.json();
+    const acct = Array.isArray(tgJson.data) && tgJson.data[0] ? tgJson.data[0] : {};
+    const trxSun = BigInt(String(acct.balance || 0));
+    let usdtRaw = 0n;
+    if (Array.isArray(acct.trc20)) {
+      for (const entry of acct.trc20) {
+        if (entry && entry[network.contractAddress] !== void 0) {
+          usdtRaw = BigInt(String(entry[network.contractAddress]));
+          break;
+        }
+      }
+    }
+    return {
+      usdtBalance: formatTokenUnits(usdtRaw, network.decimals),
+      nativeBalance: formatTokenUnits(trxSun, 6),
+      nativeSymbol: network.nativeSymbol,
+      source: "trongrid_api"
+    };
+  }
+  const paddedAddr = trimmed.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const callData = `0x70a08231${paddedAddr}`;
+  const [tokenHex, nativeHex] = await Promise.all([
+    evmRpcCall(network.rpcUrls, "eth_call", [{ to: network.contractAddress, data: callData }, "latest"]),
+    evmRpcCall(network.rpcUrls, "eth_getBalance", [trimmed, "latest"])
+  ]);
+  const tokenRaw = tokenHex && tokenHex !== "0x" ? BigInt(tokenHex) : 0n;
+  const nativeRaw = nativeHex && nativeHex !== "0x" ? BigInt(nativeHex) : 0n;
+  return {
+    usdtBalance: formatTokenUnits(tokenRaw, network.decimals),
+    nativeBalance: formatTokenUnits(nativeRaw, 18),
+    nativeSymbol: network.nativeSymbol,
+    source: "evm_json_rpc"
+  };
+}
+var BLOCKSCOUT_API_BY_NETWORK = {
+  "eth-erc20": "https://eth.blockscout.com/api/v2",
+  "polygon-pos": "https://polygon.blockscout.com/api/v2",
+  "arbitrum-one": "https://arbitrum.blockscout.com/api/v2",
+  "eth-sepolia": "https://eth-sepolia.blockscout.com/api/v2"
+};
+async function fetchRecentUsdtTransfers(network, address) {
+  const trimmed = address.trim();
+  if (network.family === "tron") {
+    try {
+      const res = await fetch(
+        `https://api.trongrid.io/v1/accounts/${encodeURIComponent(trimmed)}/transactions/trc20?limit=10&contract_address=${encodeURIComponent(network.contractAddress)}`,
+        { signal: AbortSignal.timeout(7e3) }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const rows = Array.isArray(json.data) ? json.data : [];
+        const transfers = rows.map((row) => {
+          const decimals = Number(row.token_info?.decimals ?? network.decimals);
+          const amountUsdt = formatTokenUnits(BigInt(String(row.value || "0")), decimals);
+          const fromAddress = String(row.from || "");
+          const toAddress = String(row.to || "");
+          const txHash = String(row.transaction_id || "");
+          return {
+            txHash,
+            fromAddress,
+            toAddress,
+            amountUsdt,
+            direction: toAddress === trimmed ? "in" : "out",
+            timestampIso: row.block_timestamp ? new Date(Number(row.block_timestamp)).toISOString() : void 0,
+            explorerUrl: `${network.explorerTxBase}${txHash}`
+          };
+        });
+        return { transfers, source: "trongrid_trc20" };
+      }
+    } catch {
+    }
+    const tsRes = await fetch(
+      `https://apilist.tronscanapi.com/api/token_trc20/transfers?limit=10&relatedAddress=${encodeURIComponent(trimmed)}&contract_address=${encodeURIComponent(network.contractAddress)}`,
+      { signal: AbortSignal.timeout(7e3) }
+    );
+    if (tsRes.ok) {
+      const tsJson = await tsRes.json();
+      const rows = Array.isArray(tsJson.token_transfers) ? tsJson.token_transfers : [];
+      const transfers = rows.map((row) => {
+        const decimals = Number(row.tokenInfo?.tokenDecimal ?? network.decimals);
+        const amountUsdt = formatTokenUnits(BigInt(String(row.quant || "0")), decimals);
+        const fromAddress = String(row.from_address || "");
+        const toAddress = String(row.to_address || "");
+        const txHash = String(row.transaction_id || "");
+        return {
+          txHash,
+          fromAddress,
+          toAddress,
+          amountUsdt,
+          direction: toAddress === trimmed ? "in" : "out",
+          blockNumber: row.block ? Number(row.block) : void 0,
+          timestampIso: row.block_ts ? new Date(Number(row.block_ts)).toISOString() : void 0,
+          explorerUrl: `${network.explorerTxBase}${txHash}`
+        };
+      });
+      return { transfers, source: "tronscan_trc20" };
+    }
+    return { transfers: [], source: "tron_unavailable" };
+  }
+  const etherscanKey = process.env.ETHERSCAN_API_KEY?.trim();
+  if (etherscanKey && network.chainId) {
+    try {
+      const url = `https://api.etherscan.io/v2/api?chainid=${network.chainId}&module=account&action=tokentx&contractaddress=${encodeURIComponent(network.contractAddress)}&address=${encodeURIComponent(trimmed)}&page=1&offset=10&sort=desc&apikey=${encodeURIComponent(etherscanKey)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(8e3) });
+      if (res.ok) {
+        const json = await res.json();
+        if (Array.isArray(json.result)) {
+          const lowerTarget = trimmed.toLowerCase();
+          const transfers = json.result.map((row) => {
+            const decimals = Number(row.tokenDecimal ?? network.decimals);
+            const amountUsdt = formatTokenUnits(BigInt(String(row.value || "0")), decimals);
+            const fromAddress = String(row.from || "");
+            const toAddress = String(row.to || "");
+            const txHash = String(row.hash || "");
+            return {
+              txHash,
+              fromAddress,
+              toAddress,
+              amountUsdt,
+              direction: toAddress.toLowerCase() === lowerTarget ? "in" : "out",
+              blockNumber: row.blockNumber ? Number(row.blockNumber) : void 0,
+              timestampIso: row.timeStamp ? new Date(Number(row.timeStamp) * 1e3).toISOString() : void 0,
+              explorerUrl: `${network.explorerTxBase}${txHash}`
+            };
+          });
+          return { transfers, source: "etherscan_v2_api" };
+        }
+      }
+    } catch {
+    }
+  }
+  const blockscoutBase = BLOCKSCOUT_API_BY_NETWORK[network.id];
+  if (blockscoutBase) {
+    try {
+      const res = await fetch(
+        `${blockscoutBase}/addresses/${encodeURIComponent(trimmed)}/token-transfers?type=ERC-20&token=${encodeURIComponent(network.contractAddress)}`,
+        { signal: AbortSignal.timeout(8e3) }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const items = Array.isArray(json.items) ? json.items : [];
+        const lowerTarget = trimmed.toLowerCase();
+        const lowerContract = network.contractAddress.toLowerCase();
+        const transfers = items.filter((item) => !item.token?.address || String(item.token.address).toLowerCase() === lowerContract).slice(0, 10).map((item) => {
+          const decimals = Number(item.token?.decimals ?? item.total?.decimals ?? network.decimals);
+          const rawVal = BigInt(String(item.total?.value || "0"));
+          const fromAddress = String(item.from?.hash || "");
+          const toAddress = String(item.to?.hash || "");
+          const txHash = String(item.tx_hash || item.transaction_hash || "");
+          return {
+            txHash,
+            fromAddress,
+            toAddress,
+            amountUsdt: formatTokenUnits(rawVal, decimals),
+            direction: toAddress.toLowerCase() === lowerTarget ? "in" : "out",
+            blockNumber: item.block_number ? Number(item.block_number) : void 0,
+            timestampIso: item.timestamp || void 0,
+            explorerUrl: `${network.explorerTxBase}${txHash}`
+          };
+        });
+        return { transfers, source: "blockscout_api" };
+      }
+    } catch {
+    }
+  }
+  try {
+    const latestHex = await evmRpcCall(network.rpcUrls, "eth_blockNumber", []);
+    const latestBlock = parseInt(String(latestHex || "0x0"), 16);
+    const fromBlock = Math.max(0, latestBlock - 1500);
+    const paddedAddr = `0x${trimmed.toLowerCase().replace(/^0x/, "").padStart(64, "0")}`;
+    const [incomingLogs, outgoingLogs] = await Promise.all([
+      evmRpcCall(network.rpcUrls, "eth_getLogs", [{
+        address: network.contractAddress,
+        fromBlock: `0x${fromBlock.toString(16)}`,
+        toBlock: "latest",
+        topics: [ERC20_TRANSFER_TOPIC, null, paddedAddr]
+      }]).catch(() => []),
+      evmRpcCall(network.rpcUrls, "eth_getLogs", [{
+        address: network.contractAddress,
+        fromBlock: `0x${fromBlock.toString(16)}`,
+        toBlock: "latest",
+        topics: [ERC20_TRANSFER_TOPIC, paddedAddr]
+      }]).catch(() => [])
+    ]);
+    const merged = [...Array.isArray(incomingLogs) ? incomingLogs : [], ...Array.isArray(outgoingLogs) ? outgoingLogs : []];
+    const lowerTarget = trimmed.toLowerCase();
+    const transfers = merged.slice(0, 10).map((log) => {
+      const fromAddress = `0x${String(log.topics?.[1] || "").slice(-40)}`;
+      const toAddress = `0x${String(log.topics?.[2] || "").slice(-40)}`;
+      const rawValue = log.data && log.data !== "0x" ? BigInt(log.data) : 0n;
+      const txHash = String(log.transactionHash || "");
+      return {
+        txHash,
+        fromAddress,
+        toAddress,
+        amountUsdt: formatTokenUnits(rawValue, network.decimals),
+        direction: toAddress.toLowerCase() === lowerTarget ? "in" : "out",
+        blockNumber: log.blockNumber ? parseInt(log.blockNumber, 16) : void 0,
+        explorerUrl: `${network.explorerTxBase}${txHash}`
+      };
+    });
+    return { transfers, source: "evm_rpc_logs_recent" };
+  } catch {
+    return { transfers: [], source: "evm_rpc_unavailable" };
+  }
+}
+async function verifyOnChainUsdtTransaction(params) {
+  const { network, expectedRecipient, minAmountUsdt } = params;
+  const cleanHash = params.txHash.trim();
+  const explorerUrl = `${network.explorerTxBase}${cleanHash}`;
+  if (network.family === "tron") {
+    const bareHash = cleanHash.replace(/^0x/i, "");
+    try {
+      const tsRes = await fetch(`https://apilist.tronscanapi.com/api/transaction-info?hash=${encodeURIComponent(bareHash)}`, {
+        signal: AbortSignal.timeout(8e3)
+      });
+      if (tsRes.ok) {
+        const tx = await tsRes.json();
+        if (!tx || !tx.hash && !tx.contractRet) {
+          return {
+            verified: false,
+            status: "not_found",
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            explorerUrl,
+            message: "Transaction hash not found on TRON network yet."
+          };
+        }
+        if (tx.contractRet && tx.contractRet !== "SUCCESS") {
+          return {
+            verified: false,
+            status: "failed_on_chain",
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            blockNumber: tx.block,
+            explorerUrl,
+            message: `TRON transaction reverted or failed (${tx.contractRet}).`
+          };
+        }
+        const transfers = Array.isArray(tx.trc20TransferInfo) ? tx.trc20TransferInfo : [];
+        const usdtTransfers = transfers.filter(
+          (t) => String(t.contract_address || "").trim() === network.contractAddress
+        );
+        if (usdtTransfers.length === 0) {
+          return {
+            verified: false,
+            status: "not_usdt_transfer",
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            blockNumber: tx.block,
+            explorerUrl,
+            message: "Transaction exists on TRON, but contains no USDT TRC-20 transfer event."
+          };
+        }
+        let matched = usdtTransfers[0];
+        if (expectedRecipient) {
+          const exact = usdtTransfers.find(
+            (t) => String(t.to_address || "").trim() === expectedRecipient.trim()
+          );
+          if (exact) matched = exact;
+        }
+        const decimals = Number(matched.decimals ?? network.decimals);
+        const amountUsdt = formatTokenUnits(BigInt(String(matched.amount_str || "0")), decimals);
+        const toAddr = String(matched.to_address || "").trim();
+        const fromAddr = String(matched.from_address || "").trim();
+        const confirmations = tx.confirmations ?? (tx.confirmed ? 20 : 1);
+        const timestampIso = tx.timestamp ? new Date(Number(tx.timestamp)).toISOString() : void 0;
+        if (expectedRecipient && toAddr !== expectedRecipient.trim()) {
+          return {
+            verified: false,
+            status: "recipient_mismatch",
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            fromAddress: fromAddr,
+            toAddress: toAddr,
+            amountUsdt,
+            contractAddress: network.contractAddress,
+            blockNumber: tx.block,
+            confirmations,
+            timestampIso,
+            explorerUrl,
+            message: `Recipient mismatch: sent to ${toAddr}, expected ${expectedRecipient.trim()}.`
+          };
+        }
+        if (typeof minAmountUsdt === "number" && minAmountUsdt > 0 && amountUsdt + 1e-6 < minAmountUsdt) {
+          return {
+            verified: false,
+            status: "underpaid",
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            fromAddress: fromAddr,
+            toAddress: toAddr,
+            amountUsdt,
+            contractAddress: network.contractAddress,
+            blockNumber: tx.block,
+            confirmations,
+            timestampIso,
+            explorerUrl,
+            message: `Underpaid: received ${amountUsdt} USDT, expected at least ${minAmountUsdt} USDT.`
+          };
+        }
+        return {
+          verified: true,
+          status: "confirmed",
+          network: network.id,
+          networkName: network.name,
+          txHash: bareHash,
+          fromAddress: fromAddr,
+          toAddress: toAddr,
+          amountUsdt,
+          contractAddress: network.contractAddress,
+          blockNumber: tx.block,
+          confirmations,
+          timestampIso,
+          explorerUrl,
+          message: `Verified ${amountUsdt} USDT TRC-20 transfer on TRON (${confirmations} confirmations).`
+        };
+      }
+    } catch (_err) {
+    }
+    try {
+      const tgEventsRes = await fetch(`https://api.trongrid.io/v1/transactions/${encodeURIComponent(bareHash)}/events`, {
+        signal: AbortSignal.timeout(8e3)
+      });
+      if (!tgEventsRes.ok) {
+        return {
+          verified: false,
+          status: "rpc_error",
+          network: network.id,
+          networkName: network.name,
+          txHash: bareHash,
+          explorerUrl,
+          message: `TRON explorer returned HTTP ${tgEventsRes.status}.`
+        };
+      }
+      const tgData = await tgEventsRes.json();
+      const events = Array.isArray(tgData.data) ? tgData.data : [];
+      const transferEvent = events.find(
+        (ev) => ev.event_name === "Transfer" && String(ev.contract_address || "").trim() === network.contractAddress
+      );
+      if (!transferEvent) {
+        return {
+          verified: false,
+          status: events.length === 0 ? "not_found" : "not_usdt_transfer",
+          network: network.id,
+          networkName: network.name,
+          txHash: bareHash,
+          explorerUrl,
+          message: events.length === 0 ? "Transaction not found on TronGrid yet." : "No USDT TRC-20 Transfer event found in this transaction."
+        };
+      }
+      const amountUsdt = formatTokenUnits(BigInt(String(transferEvent.result?.value || "0")), network.decimals);
+      const fromAddr = String(transferEvent.result?.from || "");
+      const toAddr = String(transferEvent.result?.to || "");
+      if (expectedRecipient && toAddr !== expectedRecipient.trim()) {
+        return {
+          verified: false,
+          status: "recipient_mismatch",
+          network: network.id,
+          networkName: network.name,
+          txHash: bareHash,
+          fromAddress: fromAddr,
+          toAddress: toAddr,
+          amountUsdt,
+          contractAddress: network.contractAddress,
+          blockNumber: transferEvent.block_number,
+          explorerUrl,
+          message: `Recipient mismatch: sent to ${toAddr}, expected ${expectedRecipient.trim()}.`
+        };
+      }
+      if (typeof minAmountUsdt === "number" && minAmountUsdt > 0 && amountUsdt + 1e-6 < minAmountUsdt) {
+        return {
+          verified: false,
+          status: "underpaid",
+          network: network.id,
+          networkName: network.name,
+          txHash: bareHash,
+          fromAddress: fromAddr,
+          toAddress: toAddr,
+          amountUsdt,
+          contractAddress: network.contractAddress,
+          blockNumber: transferEvent.block_number,
+          explorerUrl,
+          message: `Underpaid: received ${amountUsdt} USDT, expected ${minAmountUsdt} USDT.`
+        };
+      }
+      return {
+        verified: true,
+        status: "confirmed",
+        network: network.id,
+        networkName: network.name,
+        txHash: bareHash,
+        fromAddress: fromAddr,
+        toAddress: toAddr,
+        amountUsdt,
+        contractAddress: network.contractAddress,
+        blockNumber: transferEvent.block_number,
+        confirmations: 1,
+        timestampIso: transferEvent.block_timestamp ? new Date(transferEvent.block_timestamp).toISOString() : void 0,
+        explorerUrl,
+        message: `Verified ${amountUsdt} USDT TRC-20 transfer via TronGrid.`
+      };
+    } catch (err) {
+      return {
+        verified: false,
+        status: "rpc_error",
+        network: network.id,
+        networkName: network.name,
+        txHash: bareHash,
+        explorerUrl,
+        message: err?.message || "TRON blockchain lookup failed."
+      };
+    }
+  }
+  const evmHash = cleanHash.startsWith("0x") ? cleanHash : `0x${cleanHash}`;
+  const evmExplorerUrl = `${network.explorerTxBase}${evmHash}`;
+  try {
+    const [receipt, latestBlockHex] = await Promise.all([
+      evmRpcCall(network.rpcUrls, "eth_getTransactionReceipt", [evmHash]),
+      evmRpcCall(network.rpcUrls, "eth_blockNumber", [])
+    ]);
+    if (!receipt) {
+      return {
+        verified: false,
+        status: "not_found",
+        network: network.id,
+        networkName: network.name,
+        txHash: evmHash,
+        explorerUrl: evmExplorerUrl,
+        message: `Transaction not found or still pending on ${network.name}.`
+      };
+    }
+    if (receipt.status !== "0x1") {
+      return {
+        verified: false,
+        status: "failed_on_chain",
+        network: network.id,
+        networkName: network.name,
+        txHash: evmHash,
+        blockNumber: receipt.blockNumber ? parseInt(receipt.blockNumber, 16) : void 0,
+        explorerUrl: evmExplorerUrl,
+        message: `Transaction failed/reverted on ${network.name} (status: ${receipt.status}).`
+      };
+    }
+    const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
+    const transferLogs = logs.filter((log) => {
+      const isTransferTopic = Array.isArray(log.topics) && log.topics.length >= 3 && String(log.topics[0]).toLowerCase() === ERC20_TRANSFER_TOPIC;
+      if (!isTransferTopic) return false;
+      return String(log.address || "").toLowerCase() === network.contractAddress.toLowerCase();
+    });
+    if (transferLogs.length === 0) {
+      return {
+        verified: false,
+        status: "not_usdt_transfer",
+        network: network.id,
+        networkName: network.name,
+        txHash: evmHash,
+        blockNumber: receipt.blockNumber ? parseInt(receipt.blockNumber, 16) : void 0,
+        explorerUrl: evmExplorerUrl,
+        message: `Transaction succeeded on ${network.name}, but no USDT (${network.contractAddress}) Transfer event was found.`
+      };
+    }
+    let chosenLog = transferLogs[0];
+    if (expectedRecipient) {
+      const matched = transferLogs.find((log) => {
+        const logTo = `0x${String(log.topics[2]).slice(-40)}`.toLowerCase();
+        return logTo === expectedRecipient.trim().toLowerCase();
+      });
+      if (matched) chosenLog = matched;
+    }
+    const fromAddr = `0x${String(chosenLog.topics[1]).slice(-40)}`;
+    const toAddr = `0x${String(chosenLog.topics[2]).slice(-40)}`;
+    const rawValue = chosenLog.data && chosenLog.data !== "0x" ? BigInt(chosenLog.data) : 0n;
+    const amountUsdt = formatTokenUnits(rawValue, network.decimals);
+    const txBlock = receipt.blockNumber ? parseInt(receipt.blockNumber, 16) : 0;
+    const latestBlock = latestBlockHex ? parseInt(latestBlockHex, 16) : txBlock;
+    const confirmations = txBlock > 0 ? Math.max(1, latestBlock - txBlock + 1) : 1;
+    if (expectedRecipient && toAddr.toLowerCase() !== expectedRecipient.trim().toLowerCase()) {
+      return {
+        verified: false,
+        status: "recipient_mismatch",
+        network: network.id,
+        networkName: network.name,
+        txHash: evmHash,
+        fromAddress: fromAddr,
+        toAddress: toAddr,
+        amountUsdt,
+        contractAddress: network.contractAddress,
+        blockNumber: txBlock,
+        confirmations,
+        explorerUrl: evmExplorerUrl,
+        message: `Recipient mismatch: transfer sent to ${toAddr}, expected ${expectedRecipient.trim()}.`
+      };
+    }
+    if (typeof minAmountUsdt === "number" && minAmountUsdt > 0 && amountUsdt + 1e-6 < minAmountUsdt) {
+      return {
+        verified: false,
+        status: "underpaid",
+        network: network.id,
+        networkName: network.name,
+        txHash: evmHash,
+        fromAddress: fromAddr,
+        toAddress: toAddr,
+        amountUsdt,
+        contractAddress: network.contractAddress,
+        blockNumber: txBlock,
+        confirmations,
+        explorerUrl: evmExplorerUrl,
+        message: `Underpaid: received ${amountUsdt} USDT, expected at least ${minAmountUsdt} USDT.`
+      };
+    }
+    return {
+      verified: true,
+      status: "confirmed",
+      network: network.id,
+      networkName: network.name,
+      txHash: evmHash,
+      fromAddress: fromAddr,
+      toAddress: toAddr,
+      amountUsdt,
+      contractAddress: network.contractAddress,
+      blockNumber: txBlock,
+      confirmations,
+      explorerUrl: evmExplorerUrl,
+      message: `Verified ${amountUsdt} USDT on ${network.name} (${confirmations} block confirmations).`
+    };
+  } catch (err) {
+    return {
+      verified: false,
+      status: "rpc_error",
+      network: network.id,
+      networkName: network.name,
+      txHash: evmHash,
+      explorerUrl: evmExplorerUrl,
+      message: err?.message || `Unable to reach ${network.name} RPC node.`
+    };
+  }
+}
+async function dispatchSignedWebhook(callbackUrl, payload) {
+  const check = validateSafePublicWebhookUrl(callbackUrl);
+  if (!check.valid || !check.parsed) {
+    return "blocked_ssrf";
+  }
+  const secret = process.env.CUSTOM_GATEWAY_WEBHOOK_SECRET || webhookSecretFallback;
+  const bodyStr = JSON.stringify(payload);
+  const timestamp = Math.floor(Date.now() / 1e3);
+  const sig = crypto.createHmac("sha256", secret).update(`${timestamp}.${bodyStr}`).digest("hex");
+  try {
+    const res = await fetch(check.parsed.toString(), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-gateway-signature": `t=${timestamp},v1=${sig}`
+      },
+      body: bodyStr,
+      signal: AbortSignal.timeout(5e3)
+    });
+    return res.ok ? "delivered" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+function authenticateGatewayRequest(req) {
+  const authHeader = String(req.headers["authorization"] || "").trim();
+  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  const gatewayHeaderKey = String(req.headers["x-gateway-api-key"] || "").trim();
+  const standardApiKey = String(req.headers["x-api-key"] || "").trim();
+  const candidate = bearer || gatewayHeaderKey || standardApiKey;
+  if (!candidate) {
+    return { authorized: false };
+  }
+  const candidateHash = sha256Hex(candidate);
+  const envKey = process.env.CUSTOM_GATEWAY_API_KEY?.trim();
+  if (envKey) {
+    const envHash = sha256Hex(envKey);
+    if (timingSafeHexEqual(candidateHash, envHash)) {
+      return {
+        authorized: true,
+        mode: envKey.startsWith("gw_test_") ? "test" : "live",
+        name: "Environment Gateway Key"
+      };
+    }
+  }
+  for (const record of gatewayKeys) {
+    if (timingSafeHexEqual(candidateHash, record.keyHash)) {
+      record.lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
+      record.requestCount += 1;
+      persistRegistry(false);
+      return {
+        authorized: true,
+        keyRecord: record,
+        mode: record.mode,
+        name: record.name
+      };
+    }
+  }
+  return { authorized: false };
+}
+function createUsdtGatewayRouter(options) {
+  const router = express.Router();
+  router.get("/custom-gateway/networks", (_req, res) => {
+    return res.json({
+      success: true,
+      networks: USDT_NETWORKS.map(({ rpcUrls: _rpc, ...rest }) => rest)
+    });
+  });
+  router.get("/custom-gateway/keys", (_req, res) => {
+    return res.json({
+      success: true,
+      hasEnvKey: Boolean(process.env.CUSTOM_GATEWAY_API_KEY?.trim()),
+      keys: gatewayKeys.map(({ keyHash: _hash, ...pub }) => pub)
+    });
+  });
+  router.post("/custom-gateway/keys", (req, res) => {
+    const name = String(req.body?.name || "Primary Store API Key").trim().slice(0, 64);
+    const mode = req.body?.mode === "test" ? "test" : "live";
+    const rawSecret = `gw_${mode}_${crypto.randomBytes(20).toString("hex")}`;
+    const record = {
+      id: `gwk_${crypto.randomBytes(6).toString("hex")}`,
+      name: name || "Custom Gateway Key",
+      mode,
+      maskedKey: maskApiKey(rawSecret),
+      keyHash: sha256Hex(rawSecret),
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      lastUsedAt: null,
+      requestCount: 0
+    };
+    gatewayKeys.unshift(record);
+    if (gatewayKeys.length > 25) gatewayKeys.length = 25;
+    persistRegistry(true);
+    const { keyHash: _hash, ...safeMeta } = record;
+    return res.status(201).json({
+      success: true,
+      apiKey: rawSecret,
+      // Shown once upon creation
+      keyMeta: safeMeta,
+      message: "Custom Gateway API key created. Store it securely."
+    });
+  });
+  router.delete("/custom-gateway/keys/:id", (req, res) => {
+    const idx = gatewayKeys.findIndex((k) => k.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ success: false, error: "API key not found." });
+    }
+    gatewayKeys.splice(idx, 1);
+    persistRegistry(true);
+    return res.json({ success: true, message: "API key revoked." });
+  });
+  router.get("/custom-gateway/wallets", (_req, res) => {
+    return res.json({
+      success: true,
+      wallets: merchantWalletConfig,
+      etherscanApiConfigured: Boolean(process.env.ETHERSCAN_API_KEY?.trim())
+    });
+  });
+  router.post("/custom-gateway/wallets", (req, res) => {
+    const tronAddress = normalizeWalletInput(String(req.body?.tronAddress || ""));
+    const evmAddress = normalizeWalletInput(String(req.body?.evmAddress || ""));
+    const defaultWebhookUrl = String(req.body?.defaultWebhookUrl || "").trim();
+    if (tronAddress && !TRON_ADDR_REGEX.test(tronAddress)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid TRON (TRC-20) wallet address. Must start with "T" and be 34 Base58 characters.'
+      });
+    }
+    if (evmAddress && !EVM_ADDR_REGEX.test(evmAddress)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid EVM wallet address. Must start with "0x" and be 42 hex characters.'
+      });
+    }
+    if (defaultWebhookUrl) {
+      const check = validateSafePublicWebhookUrl(defaultWebhookUrl);
+      if (!check.valid) {
+        return res.status(400).json({
+          success: false,
+          error: `Webhook URL rejected: ${check.reason}`
+        });
+      }
+    }
+    merchantWalletConfig.tronAddress = tronAddress;
+    merchantWalletConfig.evmAddress = evmAddress;
+    merchantWalletConfig.defaultWebhookUrl = defaultWebhookUrl;
+    persistRegistry(true);
+    return res.json({
+      success: true,
+      wallets: merchantWalletConfig,
+      message: "Merchant USDT wallet configuration saved."
+    });
+  });
+  const requireGatewayAuth = (req, res, next) => {
+    const auth = authenticateGatewayRequest(req);
+    if (!auth.authorized) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Provide a valid Custom API Key via "Authorization: Bearer gw_...", "x-gateway-api-key", or "x-api-key" header.',
+        code: "GATEWAY_UNAUTHORIZED"
+      });
+    }
+    req.gatewayAuth = auth;
+    next();
+  };
+  router.get("/v1/usdt/health", requireGatewayAuth, (req, res) => {
+    const auth = req.gatewayAuth;
+    return res.json({
+      success: true,
+      status: "connected",
+      keyName: auth.name,
+      mode: auth.mode,
+      supportedNetworks: USDT_NETWORKS.map((n) => n.id),
+      walletsConfigured: {
+        tronTrc20: Boolean(merchantWalletConfig.tronAddress),
+        evmNetworks: Boolean(merchantWalletConfig.evmAddress)
+      },
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  });
+  router.get("/v1/usdt/balance", requireGatewayAuth, async (req, res) => {
+    const networkId = String(req.query.network || "tron-trc20");
+    const network = getNetworkConfig(networkId);
+    if (!network) {
+      return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
+    }
+    const fallbackAddr = network.family === "tron" ? merchantWalletConfig.tronAddress : merchantWalletConfig.evmAddress;
+    const rawAddr = String(req.query.address || fallbackAddr || "").trim();
+    const address = normalizeWalletInput(rawAddr);
+    if (!isValidAddressForNetwork(address, network)) {
+      const formatHint = network.family === "tron" ? 'Must start with "T" and be 34 Base58 characters (e.g. TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G), or save a TRON address in Merchant Wallets first.' : 'Must start with "0x" and be 42 hex characters, or save an EVM address in Merchant Wallets first.';
+      return res.status(400).json({
+        success: false,
+        error: `Please provide a valid ${network.name} wallet address. ${formatHint}`
+      });
+    }
+    try {
+      const bal = await fetchRealUsdtBalance(network, address);
+      return res.json({
+        success: true,
+        network: network.id,
+        networkName: network.name,
+        address,
+        contractAddress: network.contractAddress,
+        usdtBalance: bal.usdtBalance,
+        nativeBalance: bal.nativeBalance,
+        nativeSymbol: bal.nativeSymbol,
+        source: bal.source,
+        explorerUrl: `${network.explorerAddressBase}${address}`,
+        checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    } catch (err) {
+      return res.status(502).json({
+        success: false,
+        error: err?.message || `Failed to query live ${network.name} balance.`
+      });
+    }
+  });
+  router.get("/v1/usdt/transfers", requireGatewayAuth, async (req, res) => {
+    const networkId = String(req.query.network || "eth-erc20");
+    const network = getNetworkConfig(networkId);
+    if (!network) {
+      return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
+    }
+    const fallbackAddr = network.family === "tron" ? merchantWalletConfig.tronAddress : merchantWalletConfig.evmAddress;
+    const rawAddr = String(req.query.address || fallbackAddr || "").trim();
+    const address = normalizeWalletInput(rawAddr);
+    if (!isValidAddressForNetwork(address, network)) {
+      const formatHint = network.family === "tron" ? 'Must start with "T" and be 34 Base58 characters.' : 'Must start with "0x" and be 42 hex characters.';
+      return res.status(400).json({
+        success: false,
+        error: `Please provide a valid ${network.name} wallet address. ${formatHint}`
+      });
+    }
+    try {
+      const data = await fetchRecentUsdtTransfers(network, address);
+      return res.json({
+        success: true,
+        network: network.id,
+        networkName: network.name,
+        address,
+        source: data.source,
+        etherscanApiConfigured: Boolean(process.env.ETHERSCAN_API_KEY?.trim()),
+        explorerUrl: `${network.explorerAddressBase}${address}`,
+        transfers: data.transfers,
+        checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    } catch (err) {
+      return res.status(502).json({
+        success: false,
+        error: err?.message || `Failed to load recent USDT transfers on ${network.name}.`
+      });
+    }
+  });
+  router.get("/v1/usdt/scan", requireGatewayAuth, async (req, res) => {
+    const rawAddr = String(req.query.address || merchantWalletConfig.evmAddress || "").trim();
+    const address = normalizeWalletInput(rawAddr);
+    if (!EVM_ADDR_REGEX.test(address)) {
+      return res.status(400).json({
+        success: false,
+        error: "Please provide a valid EVM wallet address (0x... 42 hex chars) for multi-chain scan."
+      });
+    }
+    const evmMainnets = USDT_NETWORKS.filter((n) => n.family === "evm" && !n.isTestnet);
+    const results = await Promise.all(
+      evmMainnets.map(async (network) => {
+        try {
+          const bal = await fetchRealUsdtBalance(network, address);
+          return {
+            network: network.id,
+            networkName: network.name,
+            shortName: network.shortName,
+            usdtBalance: bal.usdtBalance,
+            nativeBalance: bal.nativeBalance,
+            nativeSymbol: bal.nativeSymbol,
+            explorerUrl: `${network.explorerAddressBase}${address}`,
+            ok: true
+          };
+        } catch {
+          return {
+            network: network.id,
+            networkName: network.name,
+            shortName: network.shortName,
+            usdtBalance: 0,
+            nativeBalance: 0,
+            nativeSymbol: network.nativeSymbol,
+            explorerUrl: `${network.explorerAddressBase}${address}`,
+            ok: false
+          };
+        }
+      })
+    );
+    const sorted = [...results].sort((a, b) => {
+      if (b.usdtBalance !== a.usdtBalance) return b.usdtBalance - a.usdtBalance;
+      return b.nativeBalance - a.nativeBalance;
+    });
+    const best = sorted.find((c) => c.usdtBalance > 0) || sorted.find((c) => c.nativeBalance > 0) || sorted[0];
+    return res.json({
+      success: true,
+      address,
+      etherscanApiConfigured: Boolean(process.env.ETHERSCAN_API_KEY?.trim()),
+      recommendedNetwork: best?.network || "eth-erc20",
+      chains: sorted,
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  });
+  router.get("/v1/usdt/invoices", requireGatewayAuth, (_req, res) => {
+    return res.json({
+      success: true,
+      count: usdtInvoices.length,
+      invoices: usdtInvoices
+    });
+  });
+  router.get("/v1/usdt/invoices/:id", requireGatewayAuth, (req, res) => {
+    const inv = usdtInvoices.find((i) => i.id === req.params.id);
+    if (!inv) {
+      return res.status(404).json({ success: false, error: "USDT invoice not found." });
+    }
+    return res.json({ success: true, invoice: inv });
+  });
+  router.post("/v1/usdt/invoices", requireGatewayAuth, (req, res) => {
+    const networkId = String(req.body?.network || "tron-trc20");
+    const network = getNetworkConfig(networkId);
+    if (!network) {
+      return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
+    }
+    const amountUsdt = Math.round((Number(req.body?.amountUsdt) || 0) * 1e6) / 1e6;
+    if (!Number.isFinite(amountUsdt) || amountUsdt <= 0) {
+      return res.status(400).json({ success: false, error: "amountUsdt must be greater than 0." });
+    }
+    const defaultAddr = network.family === "tron" ? merchantWalletConfig.tronAddress : merchantWalletConfig.evmAddress;
+    const recipientAddress = normalizeWalletInput(String(req.body?.recipientAddress || defaultAddr || ""));
+    if (!isValidAddressForNetwork(recipientAddress, network)) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid or missing ${network.name} receiving wallet address.`
+      });
+    }
+    const callbackUrl = req.body?.callbackUrl ? String(req.body.callbackUrl).trim() : merchantWalletConfig.defaultWebhookUrl;
+    if (callbackUrl) {
+      const check = validateSafePublicWebhookUrl(callbackUrl);
+      if (!check.valid) {
+        return res.status(400).json({ success: false, error: `Invalid callbackUrl: ${check.reason}` });
+      }
+    }
+    const id = `inv_usdt_${crypto.randomBytes(6).toString("hex")}`;
+    const orderId = String(req.body?.orderId || `ORD-${Date.now().toString().slice(-6)}`).trim();
+    const customerEmail = String(req.body?.customerEmail || "customer@example.com").trim();
+    const description = String(req.body?.description || `${amountUsdt} USDT Payment (${network.shortName})`).trim();
+    const now = Date.now();
+    const expiresAt = new Date(now + 30 * 60 * 1e3).toISOString();
+    const paymentUri = network.family === "tron" ? `tron:${recipientAddress}?amount=${amountUsdt}&token=${network.contractAddress}` : `ethereum:${network.contractAddress}@${network.chainId}/transfer?address=${recipientAddress}&uint256=${Math.round(amountUsdt * 10 ** Math.min(6, network.decimals))}`;
+    const invoice = {
+      id,
+      orderId,
+      amountUsdt,
+      network: network.id,
+      networkName: network.name,
+      contractAddress: network.contractAddress,
+      recipientAddress,
+      customerEmail,
+      description,
+      callbackUrl: callbackUrl || void 0,
+      status: "pending",
+      paymentUri,
+      explorerAddressUrl: `${network.explorerAddressBase}${recipientAddress}`,
+      createdAt: new Date(now).toISOString(),
+      expiresAt
+    };
+    usdtInvoices.unshift(invoice);
+    if (usdtInvoices.length > 100) usdtInvoices.length = 100;
+    persistRegistry(true);
+    return res.status(201).json({
+      success: true,
+      invoice
+    });
+  });
+  router.post("/v1/usdt/verify-tx", requireGatewayAuth, async (req, res) => {
+    const rawTxInput = String(req.body?.txHash || "").trim();
+    const txMatch = rawTxInput.match(/\b(?:0x)?[0-9a-fA-F]{64}\b/);
+    const txHash = TX_HASH_REGEX.test(rawTxInput) ? rawTxInput : txMatch && (rawTxInput.includes("http") || rawTxInput.includes("/") || rawTxInput.includes(" ")) ? txMatch[0] : rawTxInput;
+    const invoiceId = req.body?.invoiceId ? String(req.body.invoiceId).trim() : "";
+    const linkedInvoice = invoiceId ? usdtInvoices.find((i) => i.id === invoiceId) : void 0;
+    const networkId = String(req.body?.network || linkedInvoice?.network || "tron-trc20");
+    const network = getNetworkConfig(networkId);
+    if (!network) {
+      return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
+    }
+    if (!TX_HASH_REGEX.test(txHash)) {
+      if (EVM_ADDR_REGEX.test(rawTxInput) || TRON_ADDR_REGEX.test(rawTxInput)) {
+        return res.status(400).json({
+          success: false,
+          error: "You entered a wallet address (42/34 chars), not a transaction hash. Paste the 64-hex-char TxHash/TxID generated after sending USDT."
+        });
+      }
+      if (rawTxInput.startsWith("inv_usdt_")) {
+        return res.status(400).json({
+          success: false,
+          error: "You entered an Invoice ID in the TxHash field. Paste the 64-hex-char blockchain TxHash instead."
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        error: "Invalid transaction hash format. Expected 64 hex characters (with optional 0x prefix)."
+      });
+    }
+    const expectedRecipient = req.body?.expectedRecipient ? String(req.body.expectedRecipient).trim() : linkedInvoice?.recipientAddress;
+    const minAmountUsdt = typeof req.body?.minAmountUsdt === "number" ? req.body.minAmountUsdt : linkedInvoice?.amountUsdt;
+    const verification = await verifyOnChainUsdtTransaction({
+      network,
+      txHash,
+      expectedRecipient,
+      minAmountUsdt
+    });
+    if (linkedInvoice) {
+      linkedInvoice.txHash = verification.txHash;
+      linkedInvoice.fromAddress = verification.fromAddress;
+      linkedInvoice.verifiedAmountUsdt = verification.amountUsdt;
+      linkedInvoice.confirmations = verification.confirmations;
+      linkedInvoice.blockNumber = verification.blockNumber;
+      if (verification.verified) {
+        linkedInvoice.status = "paid";
+        linkedInvoice.paidAt = (/* @__PURE__ */ new Date()).toISOString();
+        options.onVerifiedUsdtPayment({
+          invoiceId: linkedInvoice.id,
+          txHash: verification.txHash,
+          network: network.id,
+          amountUsdt: verification.amountUsdt || linkedInvoice.amountUsdt,
+          customerEmail: linkedInvoice.customerEmail,
+          description: linkedInvoice.description,
+          fromAddress: verification.fromAddress,
+          toAddress: verification.toAddress,
+          explorerUrl: verification.explorerUrl
+        });
+        if (linkedInvoice.callbackUrl) {
+          linkedInvoice.webhookStatus = await dispatchSignedWebhook(linkedInvoice.callbackUrl, {
+            event: "usdt.payment.confirmed",
+            invoiceId: linkedInvoice.id,
+            orderId: linkedInvoice.orderId,
+            network: network.id,
+            txHash: verification.txHash,
+            amountUsdt: verification.amountUsdt,
+            fromAddress: verification.fromAddress,
+            toAddress: verification.toAddress,
+            confirmations: verification.confirmations,
+            verifiedAt: linkedInvoice.paidAt
+          });
+        } else {
+          linkedInvoice.webhookStatus = "not_configured";
+        }
+      } else if (verification.status === "underpaid") {
+        linkedInvoice.status = "underpaid";
+      }
+      persistRegistry(true);
+    } else if (verification.verified) {
+      options.onVerifiedUsdtPayment({
+        invoiceId: `usdt_${verification.txHash.slice(0, 10)}`,
+        txHash: verification.txHash,
+        network: network.id,
+        amountUsdt: verification.amountUsdt || 0,
+        customerEmail: String(req.body?.customerEmail || "crypto-payer@onchain.usdt"),
+        description: `Verified On-Chain USDT (${network.shortName})`,
+        fromAddress: verification.fromAddress,
+        toAddress: verification.toAddress,
+        explorerUrl: verification.explorerUrl
+      });
+    }
+    return res.json({
+      success: verification.verified,
+      verification,
+      invoice: linkedInvoice || null
+    });
+  });
+  return router;
+}
+
+// server-traffic.ts
+import express2 from "express";
+var API_CATALOG = [
+  // Custom USDT Payment Gateway API
+  {
+    method: "GET",
+    path: "/api/v1/usdt/health",
+    category: "usdt-gateway",
+    authType: "Bearer (gw_*)",
+    summary: "Verify Custom USDT Gateway API key and list supported networks",
+    sampleResponseBody: { success: true, status: "operational", networks: ["tron-trc20", "bsc-bep20", "eth-erc20"] }
+  },
+  {
+    method: "GET",
+    path: "/api/v1/usdt/balance",
+    category: "usdt-gateway",
+    authType: "Bearer (gw_*)",
+    summary: "Fetch real-time on-chain USDT and native gas balance",
+    sampleQuery: "network=tron-trc20&address=TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G",
+    sampleResponseBody: { success: true, network: "tron-trc20", usdtBalance: 124.5, nativeBalance: 45.2 }
+  },
+  {
+    method: "GET",
+    path: "/api/v1/usdt/transfers",
+    category: "usdt-gateway",
+    authType: "Bearer (gw_*)",
+    summary: "Fetch recent USDT transfers for a wallet via Etherscan V2 / Explorer",
+    sampleQuery: "network=eth-erc20&address=0x8894E0a0c962CB723c1976a4421c95949bE2D4E3",
+    sampleResponseBody: { success: true, source: "blockscout_api", transfers: [] }
+  },
+  {
+    method: "GET",
+    path: "/api/v1/usdt/scan",
+    category: "usdt-gateway",
+    authType: "Bearer (gw_*)",
+    summary: "Multi-chain EVM wallet USDT & gas balance scan (ETH, BSC, Polygon, Arbitrum)",
+    sampleQuery: "address=0xcE55E2e559bd6ADaE9Ef1C900de95494b5D6d4C1",
+    sampleResponseBody: { success: true, recommendedNetwork: "bsc-bep20", chains: [] }
+  },
+  {
+    method: "GET",
+    path: "/api/v1/usdt/invoices",
+    category: "usdt-gateway",
+    authType: "Bearer (gw_*)",
+    summary: "List all created USDT invoices",
+    sampleResponseBody: { success: true, invoices: [] }
+  },
+  {
+    method: "POST",
+    path: "/api/v1/usdt/invoices",
+    category: "usdt-gateway",
+    authType: "Bearer (gw_*)",
+    summary: "Create a new on-chain USDT payment invoice",
+    sampleRequestBody: {
+      network: "tron-trc20",
+      amountUsdt: 10,
+      orderId: "ORD-10291",
+      customerEmail: "customer@example.com",
+      description: "USDT Gateway Order"
+    },
+    sampleResponseBody: { success: true, invoice: { id: "inv_usdt_sample", status: "pending", amountUsdt: 10 } }
+  },
+  {
+    method: "POST",
+    path: "/api/v1/usdt/verify-tx",
+    category: "usdt-gateway",
+    authType: "Bearer (gw_*)",
+    summary: "Verify real blockchain USDT transfer hash and amount",
+    sampleRequestBody: {
+      network: "tron-trc20",
+      txHash: "8b3b65e0be06d5199f0bb92a9de89c2d634f73843f6fa6c7beeac63b75aa8cd4"
+    },
+    sampleResponseBody: { success: true, verification: { verified: true, amountUsdt: 10 } }
+  },
+  {
+    method: "GET",
+    path: "/api/custom-gateway/networks",
+    category: "usdt-gateway",
+    authType: "Public / Console",
+    summary: "List supported USDT blockchain networks and RPC metadata",
+    sampleResponseBody: { success: true, networks: [{ id: "tron-trc20", shortName: "TRC-20" }] }
+  },
+  {
+    method: "GET",
+    path: "/api/custom-gateway/keys",
+    category: "usdt-gateway",
+    authType: "Public / Console",
+    summary: "List registered Custom Gateway API key metadata",
+    sampleResponseBody: { success: true, keys: [], hasEnvKey: false }
+  },
+  {
+    method: "GET",
+    path: "/api/custom-gateway/wallets",
+    category: "usdt-gateway",
+    authType: "Public / Console",
+    summary: "Get configured merchant receiving TRON/EVM wallet addresses",
+    sampleResponseBody: { success: true, wallets: { tronAddress: "", evmAddress: "" } }
+  },
+  // Stripe & Payments API
+  {
+    method: "GET",
+    path: "/api/config",
+    category: "stripe",
+    authType: "Public / Console",
+    summary: "Fetch server Stripe publishable key and environment config",
+    sampleResponseBody: { publishableKey: "pk_test_...", hasServerSecretKey: false }
+  },
+  {
+    method: "POST",
+    path: "/api/verify-key",
+    category: "stripe",
+    authType: "Stripe Key Header",
+    summary: "Validate Stripe Secret/Restricted API key and account capabilities",
+    sampleResponseBody: { success: true, livemode: false, currency: "usd" }
+  },
+  {
+    method: "GET",
+    path: "/api/rate-limit-status",
+    category: "stripe",
+    authType: "Public / Console",
+    summary: "Poll Stripe API rate-limit usage (requests used vs remaining)",
+    sampleResponseBody: { success: true, requestsLastSecond: 1, limitPerSecond: 100 }
+  },
+  {
+    method: "GET",
+    path: "/api/exchange-rates",
+    category: "stripe",
+    authType: "Public / Console",
+    summary: "Fetch real-time global currency conversion rates",
+    sampleQuery: "base=USD",
+    sampleResponseBody: { success: true, base: "USD", rates: { BDT: 119.5, EUR: 0.92 } }
+  },
+  {
+    method: "POST",
+    path: "/api/create-payment-intent",
+    category: "stripe",
+    authType: "Stripe Key Header",
+    summary: "Create a Stripe PaymentIntent for checkout simulation",
+    sampleRequestBody: { amount: 2500, currency: "usd", description: "Pro Plan", customerEmail: "customer@example.com" },
+    sampleResponseBody: { clientSecret: "pi_sample_secret", id: "pi_sample", amount: 2500, currency: "usd" }
+  },
+  {
+    method: "POST",
+    path: "/api/create-subscription",
+    category: "stripe",
+    authType: "Stripe Key Header",
+    summary: "Create a recurring Stripe customer subscription",
+    sampleRequestBody: { email: "subscriber@example.com", planName: "Pro Monthly", amount: 2900, currency: "usd" },
+    sampleResponseBody: { success: true, subscriptionId: "sub_sample" }
+  },
+  {
+    method: "GET",
+    path: "/api/payment-intents",
+    category: "stripe",
+    authType: "Stripe Key Header",
+    summary: "List recorded PaymentIntent transaction logs",
+    sampleResponseBody: { success: true, paymentIntents: [] }
+  },
+  // Virtual Card API
+  {
+    method: "GET",
+    path: "/api/virtual-card",
+    category: "virtual-card",
+    authType: "Public / Console",
+    summary: "Retrieve virtual card details and balance",
+    sampleResponseBody: { success: true, card: { network: "visa", balanceUsd: 250 } }
+  },
+  {
+    method: "POST",
+    path: "/api/virtual-card/authorize-payment",
+    category: "virtual-card",
+    authType: "Public / Console",
+    summary: "Authorize a virtual card payment deduction",
+    sampleRequestBody: { merchant: "bKash Add Money", amountUsd: 10, platformCategory: "bkash" },
+    sampleResponseBody: { success: true, status: "approved" }
+  },
+  // Webhooks & System
+  {
+    method: "POST",
+    path: "/api/webhook",
+    category: "webhooks",
+    authType: "Public / Console",
+    summary: "Receive and inspect Stripe/Gateway webhook events",
+    sampleRequestBody: { id: "evt_sample", type: "payment_intent.succeeded" },
+    sampleResponseBody: { received: true }
+  },
+  {
+    method: "GET",
+    path: "/api/health",
+    category: "system",
+    authType: "Public / Console",
+    summary: "Application liveness health check",
+    sampleResponseBody: { status: "healthy" }
+  },
+  {
+    method: "GET",
+    path: "/api/system-health",
+    category: "system",
+    authType: "Public / Console",
+    summary: "Detailed server memory, latency, and endpoint diagnostics",
+    sampleResponseBody: { success: true, uptimeSeconds: 120 }
+  }
+];
+var aktoState = {
+  collectorUrl: "",
+  hasApiKey: false,
+  apiKey: "",
+  autoMirror: false,
+  pushedCount: 0,
+  lastPushAt: null,
+  lastPushStatus: null
+};
+var pendingMirrorQueue = [];
+var mirrorFlushTimer = null;
+function isPrivateOrMetadataUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "169.254.169.254" || host === "metadata.google.internal" || host === "0.0.0.0") {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+function toSafeJsonString(value) {
+  if (value === void 0 || value === null) return "";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "";
+  }
+}
+function getBaseOrigin(req) {
+  if (req.headers.origin && typeof req.headers.origin === "string") {
+    return req.headers.origin.replace(/\/$/, "");
+  }
+  const forwardedHost = req.headers["x-forwarded-host"];
+  const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
+  if (forwardedHost) {
+    return `${proto}://${forwardedHost}`;
+  }
+  const host = req.get("host");
+  return host ? `${proto}://${host}` : "http://localhost:3000";
+}
+function buildAktoBatchRecords(logs, hostHeader) {
+  return logs.map((log) => {
+    const reqHeadersObj = {
+      host: hostHeader,
+      "content-type": "application/json",
+      ...log.requestHeaders || {}
+    };
+    const resHeadersObj = {
+      "content-type": "application/json; charset=utf-8"
+    };
+    const reqPayload = toSafeJsonString(log.requestBody);
+    const resPayload = toSafeJsonString(log.responseBody);
+    const epochSeconds = Math.floor((new Date(log.isoDate).getTime() || Date.now()) / 1e3);
+    return {
+      path: log.endpoint,
+      requestHeaders: JSON.stringify(reqHeadersObj),
+      responseHeaders: JSON.stringify(resHeadersObj),
+      method: log.method.toUpperCase(),
+      requestPayload: reqPayload,
+      responsePayload: resPayload,
+      ip: "127.0.0.1",
+      time: String(epochSeconds),
+      statusCode: String(log.statusCode || 200),
+      type: "HTTP/1.1",
+      status: String(log.statusCode || 200),
+      akto_account_id: "1000000",
+      akto_vxlan_id: "0",
+      is_pending: "false",
+      source: "MIRRORING"
+    };
+  });
+}
+function buildSynthesizedCatalogLogs(origin) {
+  const now = Date.now();
+  return API_CATALOG.map((item, idx) => {
+    const urlPath = item.sampleQuery ? `${item.path}?${item.sampleQuery}` : item.path;
+    return {
+      id: `catalog_sample_${idx + 1}`,
+      timestamp: new Date(now - idx * 1e3).toLocaleTimeString(),
+      isoDate: new Date(now - idx * 1e3).toISOString(),
+      method: item.method,
+      endpoint: urlPath,
+      statusCode: 200,
+      durationMs: 14 + idx % 12,
+      status: "success",
+      eventType: `catalog.${item.category}`,
+      source: "api",
+      requestHeaders: {
+        "content-type": "application/json",
+        origin,
+        ...item.authType === "Bearer (gw_*)" ? { authorization: "Bearer gw_sample_redacted" } : {},
+        ...item.authType === "Stripe Key Header" ? { "x-stripe-secret-key": "sk_test_redacted" } : {}
+      },
+      requestBody: item.sampleRequestBody,
+      responseBody: item.sampleResponseBody || { success: true }
+    };
+  });
+}
+function buildHarDocument(logs, origin) {
+  const host = (() => {
+    try {
+      return new URL(origin).host;
+    } catch {
+      return "localhost:3000";
+    }
+  })();
+  const entries = logs.map((log) => {
+    const cleanPath = log.endpoint.startsWith("/") ? log.endpoint : `/${log.endpoint}`;
+    const fullUrl = `${origin}${cleanPath}`;
+    let queryString = [];
+    try {
+      const parsed = new URL(fullUrl);
+      queryString = Array.from(parsed.searchParams.entries()).map(([name, value]) => ({ name, value }));
+    } catch {
+      queryString = [];
+    }
+    const reqText = toSafeJsonString(log.requestBody);
+    const resText = toSafeJsonString(log.responseBody || { success: log.status === "success" });
+    const reqHeaders = Object.entries({
+      Host: host,
+      Accept: "application/json",
+      ...reqText ? { "Content-Type": "application/json" } : {},
+      ...log.requestHeaders || {}
+    }).map(([name, value]) => ({ name, value: String(value) }));
+    return {
+      startedDateTime: log.isoDate || (/* @__PURE__ */ new Date()).toISOString(),
+      time: Math.max(1, log.durationMs || 15),
+      request: {
+        method: log.method.toUpperCase(),
+        url: fullUrl,
+        httpVersion: "HTTP/1.1",
+        cookies: [],
+        headers: reqHeaders,
+        queryString,
+        ...reqText ? {
+          postData: {
+            mimeType: "application/json",
+            text: reqText
+          }
+        } : {},
+        headersSize: -1,
+        bodySize: reqText ? Buffer.byteLength(reqText, "utf8") : 0
+      },
+      response: {
+        status: log.statusCode || 200,
+        statusText: log.statusCode >= 400 ? "Error" : "OK",
+        httpVersion: "HTTP/1.1",
+        cookies: [],
+        headers: [
+          { name: "Content-Type", value: "application/json; charset=utf-8" }
+        ],
+        content: {
+          size: Buffer.byteLength(resText, "utf8"),
+          mimeType: "application/json",
+          text: resText
+        },
+        redirectURL: "",
+        headersSize: -1,
+        bodySize: Buffer.byteLength(resText, "utf8")
+      },
+      cache: {},
+      timings: {
+        send: 1,
+        wait: Math.max(1, (log.durationMs || 15) - 2),
+        receive: 1
+      }
+    };
+  });
+  return {
+    log: {
+      version: "1.2",
+      creator: {
+        name: "Stripe & USDT Gateway Traffic Connector",
+        version: "1.0.0"
+      },
+      pages: [],
+      entries
+    }
+  };
+}
+function buildOpenApiSpec(origin) {
+  const paths = {};
+  for (const ep of API_CATALOG) {
+    const methodLower = ep.method.toLowerCase();
+    if (!paths[ep.path]) paths[ep.path] = {};
+    const security = ep.authType === "Bearer (gw_*)" ? [{ BearerAuth: [] }, { GatewayHeaderAuth: [] }] : ep.authType === "Stripe Key Header" ? [{ StripeKeyHeader: [] }] : [];
+    const parameters = [];
+    if (ep.sampleQuery) {
+      const sp = new URLSearchParams(ep.sampleQuery);
+      sp.forEach((val, key) => {
+        parameters.push({
+          name: key,
+          in: "query",
+          required: false,
+          schema: { type: "string", example: val }
+        });
+      });
+    }
+    paths[ep.path][methodLower] = {
+      tags: [ep.category],
+      summary: ep.summary,
+      ...security.length > 0 ? { security } : {},
+      ...parameters.length > 0 ? { parameters } : {},
+      ...ep.sampleRequestBody ? {
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { type: "object", example: ep.sampleRequestBody }
+            }
+          }
+        }
+      } : {},
+      responses: {
+        "200": {
+          description: "Successful JSON response",
+          content: {
+            "application/json": {
+              schema: { type: "object", example: ep.sampleResponseBody || { success: true } }
+            }
+          }
+        }
+      }
+    };
+  }
+  return {
+    openapi: "3.0.3",
+    info: {
+      title: "Stripe, Virtual Card & USDT Payment Gateway API",
+      version: "1.0.0",
+      description: "Discovered API inventory for Akto OpenAPI / Swagger connector ingestion."
+    },
+    servers: [{ url: origin }],
+    components: {
+      securitySchemes: {
+        BearerAuth: { type: "http", scheme: "bearer" },
+        GatewayHeaderAuth: { type: "apiKey", in: "header", name: "x-gateway-api-key" },
+        StripeKeyHeader: { type: "apiKey", in: "header", name: "x-stripe-secret-key" }
+      }
+    },
+    paths
+  };
+}
+function buildPostmanCollection(origin) {
+  const folderMap = /* @__PURE__ */ new Map();
+  for (const ep of API_CATALOG) {
+    const cleanHost = origin.replace(/^https?:\/\//, "");
+    const proto = origin.startsWith("http://") ? "http" : "https";
+    const pathSegments = ep.path.replace(/^\//, "").split("/");
+    const headers = [
+      { key: "Content-Type", value: "application/json", type: "text" }
+    ];
+    if (ep.authType === "Bearer (gw_*)") {
+      headers.push({ key: "Authorization", value: "Bearer {{gateway_api_key}}", type: "text" });
+    } else if (ep.authType === "Stripe Key Header") {
+      headers.push({ key: "x-stripe-secret-key", value: "{{stripe_secret_key}}", type: "text" });
+    }
+    const queryArr = [];
+    if (ep.sampleQuery) {
+      new URLSearchParams(ep.sampleQuery).forEach((v, k) => queryArr.push({ key: k, value: v }));
+    }
+    const item = {
+      name: `${ep.method} ${ep.path}`,
+      request: {
+        method: ep.method,
+        header: headers,
+        url: {
+          raw: `${origin}${ep.path}${ep.sampleQuery ? `?${ep.sampleQuery}` : ""}`,
+          protocol: proto,
+          host: [cleanHost],
+          path: pathSegments,
+          ...queryArr.length > 0 ? { query: queryArr } : {}
+        },
+        ...ep.sampleRequestBody ? {
+          body: {
+            mode: "raw",
+            raw: JSON.stringify(ep.sampleRequestBody, null, 2),
+            options: { raw: { language: "json" } }
+          }
+        } : {}
+      },
+      response: []
+    };
+    const existing = folderMap.get(ep.category) || [];
+    existing.push(item);
+    folderMap.set(ep.category, existing);
+  }
+  return {
+    info: {
+      name: "Payment Gateway & USDT API Inventory (Akto)",
+      schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+    },
+    item: Array.from(folderMap.entries()).map(([folder, items]) => ({
+      name: folder.toUpperCase(),
+      item: items
+    }))
+  };
+}
+async function pushBatchToAkto(logs, hostHeader) {
+  if (!aktoState.collectorUrl) {
+    return { ok: false, count: 0, message: "Akto collector URL is not configured." };
+  }
+  if (logs.length === 0) {
+    return { ok: true, count: 0, message: "No captured traffic entries to push." };
+  }
+  const batchData = buildAktoBatchRecords(logs, hostHeader);
+  const headers = {
+    "Content-Type": "application/json"
+  };
+  if (aktoState.apiKey) {
+    headers["Authorization"] = `Bearer ${aktoState.apiKey}`;
+    headers["x-akto-token"] = aktoState.apiKey;
+  }
+  const res = await fetch(aktoState.collectorUrl, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ batchData })
+  });
+  aktoState.lastPushAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (!res.ok) {
+    const errText = await res.text().catch(() => res.statusText);
+    aktoState.lastPushStatus = `HTTP ${res.status}: ${errText.slice(0, 120)}`;
+    return { ok: false, count: 0, message: aktoState.lastPushStatus };
+  }
+  aktoState.pushedCount += batchData.length;
+  aktoState.lastPushStatus = `HTTP ${res.status} OK (${batchData.length} events pushed)`;
+  return { ok: true, count: batchData.length, message: aktoState.lastPushStatus };
+}
+function notifyTrafficCaptured(entry, hostHeader = "localhost:3000") {
+  if (!aktoState.autoMirror || !aktoState.collectorUrl) return;
+  if (entry.endpoint.startsWith("/api/traffic-connector")) return;
+  pendingMirrorQueue.push(entry);
+  if (pendingMirrorQueue.length > 50) {
+    pendingMirrorQueue.shift();
+  }
+  if (!mirrorFlushTimer) {
+    mirrorFlushTimer = setTimeout(async () => {
+      mirrorFlushTimer = null;
+      const batch = pendingMirrorQueue.splice(0, pendingMirrorQueue.length);
+      if (batch.length > 0) {
+        try {
+          await pushBatchToAkto(batch, hostHeader);
+        } catch (err) {
+          aktoState.lastPushAt = (/* @__PURE__ */ new Date()).toISOString();
+          aktoState.lastPushStatus = err?.message || "Auto-mirror push failed";
+        }
+      }
+    }, 3e3);
+  }
+}
+function createTrafficConnectorRouter(deps) {
+  const router = express2.Router();
+  const getFilteredTrafficLogs = () => {
+    return deps.getEventLogs().filter((l) => !l.endpoint.startsWith("/api/traffic-connector"));
+  };
+  router.get("/traffic-connector/inventory", (req, res) => {
+    const origin = getBaseOrigin(req);
+    const logs = getFilteredTrafficLogs();
+    const metricsMap = deps.getEndpointMetrics();
+    const inventoryMap = /* @__PURE__ */ new Map();
+    for (const def of API_CATALOG) {
+      const k = `${def.method} ${def.path}`;
+      inventoryMap.set(k, {
+        key: k,
+        method: def.method,
+        path: def.path,
+        category: def.category,
+        authType: def.authType,
+        summary: def.summary,
+        hits: 0,
+        avgLatencyMs: 0,
+        errors: 0,
+        lastStatusCode: null,
+        discoveredFrom: "catalog"
+      });
+    }
+    metricsMap.forEach((metric) => {
+      if (metric.endpoint.startsWith("/api/traffic-connector")) return;
+      const cleanPath = metric.endpoint.split("?")[0];
+      const k = `${metric.method.toUpperCase()} ${cleanPath}`;
+      const existing = inventoryMap.get(k);
+      if (existing) {
+        existing.hits += metric.count;
+        existing.avgLatencyMs = metric.avgDurationMs;
+        existing.errors += metric.errors;
+        existing.lastStatusCode = metric.lastStatusCode;
+        existing.discoveredFrom = "catalog+live";
+      } else {
+        inventoryMap.set(k, {
+          key: k,
+          method: metric.method.toUpperCase(),
+          path: cleanPath,
+          category: cleanPath.startsWith("/api/v1/usdt") ? "usdt-gateway" : "api",
+          authType: cleanPath.startsWith("/api/v1/usdt") ? "Bearer (gw_*)" : "Public / Console",
+          summary: "Observed live HTTP traffic route",
+          hits: metric.count,
+          avgLatencyMs: metric.avgDurationMs,
+          errors: metric.errors,
+          lastStatusCode: metric.lastStatusCode,
+          discoveredFrom: "live"
+        });
+      }
+    });
+    return res.json({
+      success: true,
+      origin,
+      capturedTrafficCount: logs.length,
+      inventory: Array.from(inventoryMap.values()),
+      recentTraffic: logs.slice(0, 25),
+      connector: {
+        collectorUrl: aktoState.collectorUrl,
+        hasApiKey: aktoState.hasApiKey,
+        autoMirror: aktoState.autoMirror,
+        pushedCount: aktoState.pushedCount,
+        lastPushAt: aktoState.lastPushAt,
+        lastPushStatus: aktoState.lastPushStatus
+      }
+    });
+  });
+  router.get("/traffic-connector/export/har", (req, res) => {
+    const origin = getBaseOrigin(req);
+    const liveLogs = getFilteredTrafficLogs();
+    const logsToExport = liveLogs.length >= 5 ? liveLogs : [...liveLogs, ...buildSynthesizedCatalogLogs(origin)];
+    const har = buildHarDocument(logsToExport, origin);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="akto-api-traffic.har"');
+    return res.send(JSON.stringify(har, null, 2));
+  });
+  router.get("/traffic-connector/export/openapi", (req, res) => {
+    const origin = getBaseOrigin(req);
+    const spec = buildOpenApiSpec(origin);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="gateway-openapi-3.0.json"');
+    return res.send(JSON.stringify(spec, null, 2));
+  });
+  router.get("/traffic-connector/export/postman", (req, res) => {
+    const origin = getBaseOrigin(req);
+    const collection = buildPostmanCollection(origin);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="gateway-postman-collection.json"');
+    return res.send(JSON.stringify(collection, null, 2));
+  });
+  router.get("/traffic-connector/export/akto-batch", (req, res) => {
+    const origin = getBaseOrigin(req);
+    const liveLogs = getFilteredTrafficLogs();
+    const logsToExport = liveLogs.length > 0 ? liveLogs : buildSynthesizedCatalogLogs(origin);
+    const hostHeader = req.get("host") || "localhost:3000";
+    const payload = { batchData: buildAktoBatchRecords(logsToExport, hostHeader) };
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="akto-traffic-batch.json"');
+    return res.send(JSON.stringify(payload, null, 2));
+  });
+  router.post("/traffic-connector/sample-traffic", async (req, res) => {
+    const port = process.env.PORT || 3e3;
+    const localBase = `http://127.0.0.1:${port}`;
+    const gatewayKey = req.headers["x-gateway-api-key"] || req.body?.gatewayApiKey || "";
+    const probeTargets = [
+      { method: "GET", path: "/api/config" },
+      { method: "GET", path: "/api/rate-limit-status" },
+      { method: "GET", path: "/api/exchange-rates?base=USD" },
+      { method: "GET", path: "/api/custom-gateway/networks" },
+      { method: "GET", path: "/api/custom-gateway/keys" },
+      { method: "GET", path: "/api/custom-gateway/wallets" },
+      { method: "GET", path: "/api/virtual-card" },
+      { method: "GET", path: "/api/payment-intents" }
+    ];
+    if (gatewayKey.trim()) {
+      probeTargets.push(
+        {
+          method: "GET",
+          path: "/api/v1/usdt/health",
+          headers: { Authorization: `Bearer ${gatewayKey.trim()}` }
+        },
+        {
+          method: "GET",
+          path: "/api/v1/usdt/invoices",
+          headers: { Authorization: `Bearer ${gatewayKey.trim()}` }
+        }
+      );
+    }
+    const results = [];
+    for (const target of probeTargets) {
+      try {
+        const resp = await fetch(`${localBase}${target.path}`, {
+          method: target.method,
+          headers: {
+            "Content-Type": "application/json",
+            ...target.headers || {}
+          },
+          ...target.body ? { body: JSON.stringify(target.body) } : {}
+        });
+        results.push({ method: target.method, path: target.path, status: resp.status });
+      } catch {
+        results.push({ method: target.method, path: target.path, status: 0 });
+      }
+    }
+    return res.json({
+      success: true,
+      probedCount: results.length,
+      results,
+      capturedTrafficCount: getFilteredTrafficLogs().length
+    });
+  });
+  router.post("/traffic-connector/config", (req, res) => {
+    const { collectorUrl, apiKey, autoMirror } = req.body || {};
+    const trimmedUrl = typeof collectorUrl === "string" ? collectorUrl.trim() : "";
+    if (trimmedUrl && isPrivateOrMetadataUrl(trimmedUrl)) {
+      return res.status(400).json({
+        success: false,
+        error: "Please enter a valid http:// or https:// Akto Data Ingestion URL."
+      });
+    }
+    aktoState.collectorUrl = trimmedUrl;
+    if (typeof apiKey === "string" && apiKey.trim()) {
+      aktoState.apiKey = apiKey.trim();
+      aktoState.hasApiKey = true;
+    } else if (apiKey === "") {
+      aktoState.apiKey = "";
+      aktoState.hasApiKey = false;
+    }
+    aktoState.autoMirror = Boolean(autoMirror && trimmedUrl);
+    return res.json({
+      success: true,
+      connector: {
+        collectorUrl: aktoState.collectorUrl,
+        hasApiKey: aktoState.hasApiKey,
+        autoMirror: aktoState.autoMirror,
+        pushedCount: aktoState.pushedCount,
+        lastPushAt: aktoState.lastPushAt,
+        lastPushStatus: aktoState.lastPushStatus
+      }
+    });
+  });
+  router.post("/traffic-connector/push-akto", async (req, res) => {
+    const overrideUrl = typeof req.body?.collectorUrl === "string" ? req.body.collectorUrl.trim() : "";
+    if (overrideUrl) {
+      if (isPrivateOrMetadataUrl(overrideUrl)) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid collector URL. Use http:// or https://."
+        });
+      }
+      aktoState.collectorUrl = overrideUrl;
+    }
+    if (typeof req.body?.apiKey === "string" && req.body.apiKey.trim()) {
+      aktoState.apiKey = req.body.apiKey.trim();
+      aktoState.hasApiKey = true;
+    }
+    if (!aktoState.collectorUrl) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter your Akto Data Ingestion URL first (or download the .har / OpenAPI file to upload manually)."
+      });
+    }
+    try {
+      const origin = getBaseOrigin(req);
+      const liveLogs = getFilteredTrafficLogs();
+      const logsToPush = liveLogs.length > 0 ? liveLogs.slice(0, 50) : buildSynthesizedCatalogLogs(origin);
+      const hostHeader = req.get("host") || "localhost:3000";
+      const pushResult = await pushBatchToAkto(logsToPush, hostHeader);
+      if (!pushResult.ok) {
+        return res.status(502).json({
+          success: false,
+          error: pushResult.message
+        });
+      }
+      return res.json({
+        success: true,
+        pushedCount: pushResult.count,
+        message: pushResult.message
+      });
+    } catch (err) {
+      aktoState.lastPushAt = (/* @__PURE__ */ new Date()).toISOString();
+      aktoState.lastPushStatus = err?.message || "Network error reaching Akto collector";
+      return res.status(502).json({
+        success: false,
+        error: aktoState.lastPushStatus
+      });
+    }
+  });
+  router.delete("/traffic-connector/logs", (_req, res) => {
+    deps.clearEventLogs();
+    return res.json({ success: true });
+  });
+  return router;
+}
+
+// server-api.ts
 dotenv.config();
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path.dirname(__filename);
-var app = express();
+var __dirname = path2.dirname(__filename);
+var app = express3();
 app.set("trust proxy", 1);
 app.use(cors());
 app.use((_req, res, next) => {
@@ -24,12 +2144,12 @@ app.use((_req, res, next) => {
   res.setHeader("Expires", "0");
   next();
 });
-app.use(express.json({
+app.use(express3.json({
   verify: (req, _res, buf) => {
     req.rawBody = buf;
   }
 }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express3.urlencoded({ extended: true }));
 var requestTimestamps = [
   Date.now() - 42e3,
   Date.now() - 31e3,
@@ -52,7 +2172,7 @@ function recordApiRateHit(count = 1) {
   }
 }
 app.use("/api", (req, _res, next) => {
-  if (!req.path.startsWith("/rate-limit")) {
+  if (!req.path.startsWith("/rate-limit") && !req.path.startsWith("/stripe-usage") && !req.path.startsWith("/exchange-rates") && !req.path.startsWith("/system-health")) {
     recordApiRateHit(1);
   }
   next();
@@ -435,7 +2555,7 @@ function evaluateSystemBottlenecks() {
   };
 }
 app.use((req, res, next) => {
-  if (!req.path.startsWith("/api") || req.path.startsWith("/api/event-logs") || req.path === "/api/health") {
+  if (!req.path.startsWith("/api") || req.path.startsWith("/api/event-logs") || req.path.startsWith("/api/traffic-connector") || req.path === "/api/health") {
     return next();
   }
   const startTime = Date.now();
@@ -466,12 +2586,23 @@ app.use((req, res, next) => {
     if (req.headers["content-type"]) safeHeaders["content-type"] = String(req.headers["content-type"]);
     if (req.headers["stripe-signature"]) safeHeaders["stripe-signature"] = String(req.headers["stripe-signature"]).substring(0, 24) + "...";
     if (req.headers["x-stripe-secret-key"]) safeHeaders["x-stripe-secret-key"] = "sk_***hidden***";
+    if (req.headers["x-gateway-api-key"]) safeHeaders["x-gateway-api-key"] = "gw_***hidden***";
+    if (req.headers["x-api-key"]) safeHeaders["x-api-key"] = "gw_***hidden***";
+    if (req.headers["authorization"]) safeHeaders["authorization"] = "Bearer ***hidden***";
     let sanitizedBody = req.body;
     if (sanitizedBody && typeof sanitizedBody === "object") {
       try {
         sanitizedBody = JSON.parse(JSON.stringify(sanitizedBody));
         if (sanitizedBody.secretKey) sanitizedBody.secretKey = "sk_***hidden***";
         if (sanitizedBody.key) sanitizedBody.key = "sk_***hidden***";
+        if (sanitizedBody.apiKey) sanitizedBody.apiKey = "gw_***hidden***";
+      } catch {
+      }
+    }
+    let sanitizedResponse = capturedResponse;
+    if (sanitizedResponse && typeof sanitizedResponse === "object" && sanitizedResponse.apiKey) {
+      try {
+        sanitizedResponse = { ...sanitizedResponse, apiKey: "gw_***shown_once***" };
       } catch {
       }
     }
@@ -488,6 +2619,8 @@ app.use((req, res, next) => {
       determinedEventType = "stripe.account.verify";
     } else if (req.path === "/api/ai-chat") {
       determinedEventType = "ai.agent.tool_call";
+    } else if (req.path.startsWith("/api/v1/usdt")) {
+      determinedEventType = `usdt.gateway.${req.path.replace("/api/v1/usdt/", "").replace(/\//g, ".")}`;
     }
     const logEntry = {
       id: logId,
@@ -502,13 +2635,14 @@ app.use((req, res, next) => {
       source: req.path === "/api/webhook" ? "webhook" : "api",
       requestBody: sanitizedBody,
       requestHeaders: safeHeaders,
-      responseBody: capturedResponse,
+      responseBody: sanitizedResponse,
       error: !isSuccess ? capturedResponse?.error || capturedResponse?.message || `HTTP ${statusCode}` : null
     };
     apiEventLogs.unshift(logEntry);
     if (apiEventLogs.length > 150) {
       apiEventLogs.length = 150;
     }
+    notifyTrafficCaptured(logEntry, req.get("host") || "localhost:3000");
   });
   next();
 });
@@ -780,32 +2914,181 @@ var handleVerifyKey = async (req, res) => {
 };
 app.get("/api/verify-key", handleVerifyKey);
 app.post("/api/verify-key", handleVerifyKey);
-function getRateLimitStatus(secretKey) {
+var lastStripeProbe = null;
+function resolveActiveStripeSecretKey(secretKey) {
+  const candidate = secretKey && secretKey.trim() || process.env.STRIPE_SECRET_KEY || "";
+  return isRealStripeKey(candidate) ? candidate.trim() : "";
+}
+function parseOptionalInt(val) {
+  if (!val) return null;
+  const n = parseInt(val, 10);
+  return Number.isFinite(n) ? n : null;
+}
+async function probeStripeApiUsage(secretKey, forceProbe = false) {
+  const activeKey = resolveActiveStripeSecretKey(secretKey);
+  const now = Date.now();
+  const keyFingerprint = activeKey ? `${activeKey.slice(0, 10)}...${activeKey.slice(-4)}` : "simulation";
+  if (!forceProbe && lastStripeProbe && lastStripeProbe.keyFingerprint === keyFingerprint && now - lastStripeProbe.timestampMs < 4e3) {
+    return lastStripeProbe;
+  }
+  if (!activeKey) {
+    const cutoffSec = now - 1e3;
+    const usedSec = requestTimestamps.filter((t) => t >= cutoffSec).length;
+    const simLimit = 25;
+    const simRemaining = Math.max(0, simLimit - usedSec);
+    const resetEpoch = Math.ceil((now + 1e3) / 1e3);
+    const reqId = `req_sim_${Math.random().toString(36).substring(2, 12)}`;
+    const simProbe = {
+      keyFingerprint,
+      timestampMs: now,
+      active: false,
+      headerSource: "simulation",
+      endpoint: "GET https://api.stripe.com/v1/balance (Simulated)",
+      httpStatus: simRemaining === 0 ? 429 : 200,
+      latencyMs: 14,
+      polledAt: new Date(now).toISOString(),
+      requestId: reqId,
+      stripeVersion: "2025-02-24.acacia",
+      rateLimitHeaderLimit: simLimit,
+      rateLimitHeaderRemaining: simRemaining,
+      rateLimitHeaderReset: String(resetEpoch),
+      retryAfter: simRemaining === 0 ? "1" : null,
+      shouldRetry: simRemaining === 0 ? "true" : "false",
+      headers: {
+        "request-id": reqId,
+        "stripe-version": "2025-02-24.acacia",
+        "x-stripe-rate-limit-limit": String(simLimit),
+        "x-stripe-rate-limit-remaining": String(simRemaining),
+        "x-stripe-rate-limit-reset": String(resetEpoch),
+        "stripe-should-retry": simRemaining === 0 ? "true" : "false",
+        "content-type": "application/json",
+        "x-telemetry-mode": "sandbox-simulation"
+      },
+      error: null
+    };
+    lastStripeProbe = simProbe;
+    return simProbe;
+  }
+  const start = performance.now();
+  try {
+    recordApiRateHit(1);
+    const stripeRes = await fetch("https://api.stripe.com/v1/balance", {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${activeKey}`,
+        "Stripe-Version": "2025-02-24.acacia"
+      },
+      signal: AbortSignal.timeout(5e3)
+    });
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    const interestingHeaderNames = [
+      "request-id",
+      "stripe-version",
+      "stripe-should-retry",
+      "x-stripe-rate-limit-limit",
+      "x-stripe-rate-limit-remaining",
+      "x-stripe-rate-limit-reset",
+      "ratelimit-limit",
+      "ratelimit-remaining",
+      "ratelimit-reset",
+      "retry-after",
+      "access-control-expose-headers",
+      "content-type",
+      "date"
+    ];
+    const capturedHeaders = {};
+    interestingHeaderNames.forEach((name) => {
+      const val = stripeRes.headers.get(name);
+      if (val !== null) {
+        capturedHeaders[name] = val;
+      }
+    });
+    const rateLimitHeaderLimit = parseOptionalInt(capturedHeaders["x-stripe-rate-limit-limit"]) ?? parseOptionalInt(capturedHeaders["ratelimit-limit"]);
+    const rateLimitHeaderRemaining = parseOptionalInt(capturedHeaders["x-stripe-rate-limit-remaining"]) ?? parseOptionalInt(capturedHeaders["ratelimit-remaining"]);
+    const rateLimitHeaderReset = capturedHeaders["x-stripe-rate-limit-reset"] ?? capturedHeaders["ratelimit-reset"] ?? null;
+    let errMsg = null;
+    if (!stripeRes.ok) {
+      const errJson = await stripeRes.json().catch(() => null);
+      errMsg = errJson?.error?.message || `Stripe returned HTTP ${stripeRes.status}`;
+    }
+    const probeResult = {
+      keyFingerprint,
+      timestampMs: Date.now(),
+      active: true,
+      headerSource: rateLimitHeaderLimit !== null && rateLimitHeaderRemaining !== null ? "stripe_live_headers" : "stripe_api_probe",
+      endpoint: "GET https://api.stripe.com/v1/balance",
+      httpStatus: stripeRes.status,
+      latencyMs,
+      polledAt: (/* @__PURE__ */ new Date()).toISOString(),
+      requestId: capturedHeaders["request-id"] || null,
+      stripeVersion: capturedHeaders["stripe-version"] || "2025-02-24.acacia",
+      rateLimitHeaderLimit,
+      rateLimitHeaderRemaining,
+      rateLimitHeaderReset,
+      retryAfter: capturedHeaders["retry-after"] || null,
+      shouldRetry: capturedHeaders["stripe-should-retry"] || null,
+      headers: capturedHeaders,
+      error: errMsg
+    };
+    lastStripeProbe = probeResult;
+    return probeResult;
+  } catch (err) {
+    const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    const failedProbe = {
+      keyFingerprint,
+      timestampMs: Date.now(),
+      active: true,
+      headerSource: "error",
+      endpoint: "GET https://api.stripe.com/v1/balance",
+      httpStatus: 0,
+      latencyMs,
+      polledAt: (/* @__PURE__ */ new Date()).toISOString(),
+      requestId: null,
+      stripeVersion: null,
+      rateLimitHeaderLimit: null,
+      rateLimitHeaderRemaining: null,
+      rateLimitHeaderReset: null,
+      retryAfter: null,
+      shouldRetry: null,
+      headers: {},
+      error: err?.message || "Unable to reach Stripe API"
+    };
+    lastStripeProbe = failedProbe;
+    return failedProbe;
+  }
+}
+function getRateLimitStatus(secretKey, stripeProbe) {
   const now = Date.now();
   const cutoffHour = now - 36e5;
   while (requestTimestamps.length > 0 && requestTimestamps[0] < cutoffHour) {
     requestTimestamps.shift();
   }
   const cutoffSec = now - 1e3;
-  const currentPerSecond = requestTimestamps.filter((t) => t >= cutoffSec).length;
+  let currentPerSecond = requestTimestamps.filter((t) => t >= cutoffSec).length;
   const cutoffMin = now - 6e4;
   const currentPerMinute = requestTimestamps.filter((t) => t >= cutoffMin).length;
   const hourlyUsage = requestTimestamps.length;
-  const isLive = Boolean(
-    secretKey && secretKey.startsWith("sk_live_") || process.env.STRIPE_SECRET_KEY && process.env.STRIPE_SECRET_KEY.startsWith("sk_live_")
-  );
-  const limitPerSecond = isLive ? 100 : 25;
+  const activeKey = resolveActiveStripeSecretKey(secretKey);
+  const isLive = Boolean(activeKey.startsWith("sk_live_") || activeKey.startsWith("rk_live_"));
+  let limitPerSecond = isLive ? 100 : 25;
   const limitPerMinute = isLive ? 6e3 : 1500;
-  const rateUsagePercentSec = Math.min(100, Math.round(currentPerSecond / limitPerSecond * 100));
-  const rateUsagePercentMin = Math.min(100, Math.round(currentPerMinute / limitPerMinute * 100));
+  let requestsRemainingPerSecond = Math.max(0, limitPerSecond - currentPerSecond);
+  if (stripeProbe && stripeProbe.headerSource === "stripe_live_headers" && typeof stripeProbe.rateLimitHeaderLimit === "number" && typeof stripeProbe.rateLimitHeaderRemaining === "number") {
+    limitPerSecond = stripeProbe.rateLimitHeaderLimit;
+    requestsRemainingPerSecond = Math.max(0, stripeProbe.rateLimitHeaderRemaining);
+    currentPerSecond = Math.max(currentPerSecond, limitPerSecond - requestsRemainingPerSecond);
+  }
+  const requestsRemainingPerMinute = Math.max(0, limitPerMinute - currentPerMinute);
+  const rateUsagePercentSec = Math.min(100, Math.round(currentPerSecond / Math.max(1, limitPerSecond) * 100));
+  const rateUsagePercentMin = Math.min(100, Math.round(currentPerMinute / Math.max(1, limitPerMinute) * 100));
   let status = "healthy";
-  let statusMessage = "Optimal testing capacity. Normal throughput.";
-  if (rateUsagePercentSec >= 100 || rateUsagePercentMin >= 100) {
+  let statusMessage = "Optimal API capacity. Normal request velocity.";
+  if (stripeProbe?.httpStatus === 429 || rateUsagePercentSec >= 100 || rateUsagePercentMin >= 100) {
     status = "throttled";
-    statusMessage = "Rate limit reached (HTTP 429 Throttle Warning). Auto-pacing active to protect testing.";
+    statusMessage = "Rate limit reached (HTTP 429 Throttle Warning). Auto-pacing active to protect production.";
   } else if (rateUsagePercentSec >= 80 || rateUsagePercentMin >= 80) {
     status = "critical";
-    statusMessage = "High volume burst detected. Approaching Stripe rate limit threshold.";
+    statusMessage = "High volume burst detected. Approaching Stripe API rate limit threshold.";
   } else if (rateUsagePercentSec >= 40 || rateUsagePercentMin >= 40) {
     status = "elevated";
     statusMessage = "Moderate API request velocity. Safe for ongoing operations.";
@@ -830,8 +3113,10 @@ function getRateLimitStatus(secretKey) {
     success: true,
     currentPerSecond,
     limitPerSecond,
+    requestsRemainingPerSecond,
     currentPerMinute,
     limitPerMinute,
+    requestsRemainingPerMinute,
     hourlyUsage,
     totalRequestsTracked: totalRequestsCounter,
     rateUsagePercentSec,
@@ -843,22 +3128,33 @@ function getRateLimitStatus(secretKey) {
     isLiveMode: isLive,
     safetyGuardActive,
     recentHistory,
+    stripeProbe: stripeProbe || lastStripeProbe || void 0,
     lastUpdated: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-app.get("/api/rate-limit-status", (req, res) => {
+app.get("/api/rate-limit-status", async (req, res) => {
   const customKey = req.headers["x-stripe-secret-key"] || "";
-  return res.json(getRateLimitStatus(customKey));
+  const shouldProbe = req.query.probe === "true" || req.query.probe === "1";
+  const forceProbe = req.query.force === "true" || req.query.force === "1";
+  const probe = shouldProbe ? await probeStripeApiUsage(customKey, forceProbe) : await probeStripeApiUsage(customKey, false);
+  return res.json(getRateLimitStatus(customKey, probe));
 });
-app.post("/api/rate-limit/test-burst", (req, res) => {
+app.post("/api/stripe-usage/probe", async (req, res) => {
+  const customKey = req.headers["x-stripe-secret-key"] || "";
+  const probe = await probeStripeApiUsage(customKey, true);
+  return res.json(getRateLimitStatus(customKey, probe));
+});
+app.post("/api/rate-limit/test-burst", async (req, res) => {
+  const customKey = req.headers["x-stripe-secret-key"] || "";
   const { burstCount = 5 } = req.body;
   const count = Math.min(25, Math.max(1, Number(burstCount) || 5));
   recordApiRateHit(count);
+  const probe = await probeStripeApiUsage(customKey, true);
   return res.json({
     success: true,
     burstCount: count,
     message: `Dispatched test burst of ${count} requests to verify real-time rate usage monitor.`,
-    status: getRateLimitStatus()
+    status: getRateLimitStatus(customKey, probe)
   });
 });
 app.post("/api/rate-limit/toggle-guard", (req, res) => {
@@ -873,12 +3169,100 @@ app.post("/api/rate-limit/toggle-guard", (req, res) => {
     message: safetyGuardActive ? "Auto-Pacing Safety Guard enabled: Throttles rapid bursts to prevent 429 testing interruptions." : "Auto-Pacing Safety Guard disabled."
   });
 });
-app.post("/api/rate-limit/reset", (_req, res) => {
+app.post("/api/rate-limit/reset", async (req, res) => {
+  const customKey = req.headers["x-stripe-secret-key"] || "";
   requestTimestamps.length = 0;
+  lastStripeProbe = null;
+  const probe = await probeStripeApiUsage(customKey, false);
   return res.json({
     success: true,
     message: "Rate usage monitor history cleared.",
-    status: getRateLimitStatus()
+    status: getRateLimitStatus(customKey, probe)
+  });
+});
+var BASELINE_USD_RATES = {
+  USD: 1,
+  EUR: 0.921,
+  GBP: 0.789,
+  BDT: 119.5,
+  JPY: 154.2,
+  INR: 84.35,
+  CAD: 1.392,
+  AUD: 1.531,
+  SGD: 1.341,
+  CHF: 0.882,
+  AED: 3.6725,
+  KRW: 1388
+};
+var fxCache = null;
+var FX_CACHE_TTL_MS = 15 * 60 * 1e3;
+function rebaseRates(usdRates, baseCurrency) {
+  const baseUpper = (baseCurrency || "USD").toUpperCase();
+  const baseRate = usdRates[baseUpper] || 1;
+  const rebased = {};
+  for (const [code, rateFromUsd] of Object.entries(usdRates)) {
+    rebased[code] = Math.round(rateFromUsd / baseRate * 1e6) / 1e6;
+  }
+  rebased[baseUpper] = 1;
+  return rebased;
+}
+app.get("/api/exchange-rates", async (req, res) => {
+  const base = String(req.query.base || "USD").toUpperCase();
+  const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
+  const now = Date.now();
+  if (!forceRefresh && fxCache && now - fxCache.fetchedAtMs < FX_CACHE_TTL_MS) {
+    return res.json({
+      success: true,
+      base,
+      rates: rebaseRates(fxCache.usdRates, base),
+      source: "cached",
+      fetchedAt: fxCache.fetchedAt,
+      nextUpdateUtc: fxCache.nextUpdateUtc
+    });
+  }
+  try {
+    const fxRes = await fetch("https://open.er-api.com/v6/latest/USD", {
+      signal: AbortSignal.timeout(4e3)
+    });
+    if (fxRes.ok) {
+      const fxJson = await fxRes.json();
+      if (fxJson && fxJson.result === "success" && fxJson.rates) {
+        const mergedRates = { ...BASELINE_USD_RATES };
+        for (const key of Object.keys(BASELINE_USD_RATES)) {
+          if (typeof fxJson.rates[key] === "number" && fxJson.rates[key] > 0) {
+            mergedRates[key] = fxJson.rates[key];
+          }
+        }
+        for (const [k, v] of Object.entries(fxJson.rates)) {
+          if (typeof v === "number" && v > 0 && !(k in mergedRates)) {
+            mergedRates[k] = v;
+          }
+        }
+        fxCache = {
+          usdRates: mergedRates,
+          fetchedAtMs: now,
+          fetchedAt: new Date(now).toISOString(),
+          nextUpdateUtc: fxJson.time_next_update_utc
+        };
+        return res.json({
+          success: true,
+          base,
+          rates: rebaseRates(mergedRates, base),
+          source: "live_api",
+          fetchedAt: fxCache.fetchedAt,
+          nextUpdateUtc: fxCache.nextUpdateUtc
+        });
+      }
+    }
+  } catch (_err) {
+  }
+  const fallbackRates = fxCache ? fxCache.usdRates : BASELINE_USD_RATES;
+  return res.json({
+    success: true,
+    base,
+    rates: rebaseRates(fallbackRates, base),
+    source: fxCache ? "cached" : "fallback",
+    fetchedAt: fxCache ? fxCache.fetchedAt : new Date(now).toISOString()
   });
 });
 app.post("/api/create-payment-intent", async (req, res) => {
@@ -1689,6 +4073,7 @@ app.post("/api/payment-intents/record", (req, res) => {
   const {
     id,
     amount,
+    amountRaw,
     currency = "USD",
     status = "succeeded",
     customerEmail,
@@ -1702,12 +4087,16 @@ app.post("/api/payment-intents/record", (req, res) => {
   const now = Math.floor(Date.now() / 1e3);
   const isSuccess = status === "succeeded";
   const isFailed = status === "requires_payment_method" || status === "canceled" || status === "failed" || Boolean(lastPaymentError);
-  const numAmount = typeof amount === "number" ? amount : parseFloat(String(amount)) || 10;
-  const normalizedAmount = numAmount > 100 ? numAmount / 100 : numAmount;
+  const curLower = String(currency).toLowerCase();
+  const isZeroDecimal = ["jpy", "krw", "vnd", "clp", "pyg", "rwf", "ugx", "xaf", "xof", "bif", "djf", "gnf", "isk", "kmf", "mga", "vuv", "xpf"].includes(curLower);
+  const parsedAmount = typeof amount === "number" ? amount : parseFloat(String(amount)) || 10;
+  const parsedRaw = typeof amountRaw === "number" && Number.isFinite(amountRaw) ? Math.round(amountRaw) : null;
+  const normalizedAmount = parsedRaw !== null ? isZeroDecimal ? parsedRaw : parsedRaw / 100 : parsedAmount;
+  const computedRaw = parsedRaw !== null ? parsedRaw : isZeroDecimal ? Math.round(normalizedAmount) : Math.round(normalizedAmount * 100);
   const newRecord = {
     id: id || `pi_sim_${Math.random().toString(36).substring(2, 11)}`,
     amount: normalizedAmount,
-    amountRaw: Math.round(normalizedAmount * 100),
+    amountRaw: computedRaw,
     currency: String(currency).toUpperCase(),
     status: isSuccess ? "succeeded" : status === "failed" ? "requires_payment_method" : status,
     isSuccess,
@@ -1886,6 +4275,47 @@ self.addEventListener('activate', (e) => {
 });
 `);
 });
+app.use(
+  "/api",
+  createUsdtGatewayRouter({
+    onVerifiedUsdtPayment: (payment) => {
+      const nowSec2 = Math.floor(Date.now() / 1e3);
+      const record = {
+        id: payment.invoiceId,
+        amount: payment.amountUsdt,
+        amountRaw: Math.round(payment.amountUsdt * 100),
+        currency: "USDT",
+        status: "succeeded",
+        isSuccess: true,
+        isFailed: false,
+        created: nowSec2,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+        dateFormatted: (/* @__PURE__ */ new Date()).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" }),
+        customerEmail: payment.customerEmail || "crypto-payer@onchain.usdt",
+        customerName: payment.fromAddress ? `${payment.fromAddress.slice(0, 8)}...` : "On-Chain USDT Sender",
+        paymentMethodType: `usdt_${payment.network}`,
+        cardBrand: payment.network,
+        cardLast4: payment.txHash.slice(-4),
+        description: `${payment.description} (Tx: ${payment.txHash.slice(0, 12)}...)`,
+        receiptUrl: payment.explorerUrl,
+        livemode: !payment.network.includes("testnet") && !payment.network.includes("sepolia")
+      };
+      sessionPaymentIntents.unshift(record);
+      if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
+    }
+  })
+);
+app.use(
+  "/api",
+  createTrafficConnectorRouter({
+    getEventLogs: () => apiEventLogs,
+    clearEventLogs: () => {
+      apiEventLogs.length = 0;
+    },
+    getEndpointMetrics: () => endpointMetrics
+  })
+);
 app.post("/api/client-errors", (req, res) => {
   try {
     const { id, message, stack, componentStack, errorType, url, userAgent, metadata } = req.body || {};
@@ -1982,6 +4412,8 @@ app.use((err, req, res, _next) => {
   console.error(err.stack || err);
   const safeHeaders = { ...req.headers };
   if (safeHeaders["x-stripe-secret-key"]) safeHeaders["x-stripe-secret-key"] = "sk_***hidden***";
+  if (safeHeaders["x-gateway-api-key"]) safeHeaders["x-gateway-api-key"] = "gw_***hidden***";
+  if (safeHeaders["x-api-key"]) safeHeaders["x-api-key"] = "gw_***hidden***";
   if (safeHeaders["authorization"]) safeHeaders["authorization"] = "Bearer ***hidden***";
   if (safeHeaders["cookie"]) safeHeaders["cookie"] = "***hidden***";
   const logEntry = {
@@ -2031,7 +4463,7 @@ var server_api_default = app;
 
 // server.ts
 var __filename2 = fileURLToPath2(import.meta.url);
-var __dirname2 = path2.dirname(__filename2);
+var __dirname2 = path3.dirname(__filename2);
 var PORT = process.env.PORT || 3e3;
 var isProd = process.env.NODE_ENV === "production";
 async function startServer() {
@@ -2055,18 +4487,18 @@ async function startServer() {
     mountStaticServing();
   }
   function mountStaticServing() {
-    server_api_default.use("/src/assets", express2.static(path2.join(__dirname2, "src/assets")));
-    server_api_default.use("/assets", express2.static(path2.join(__dirname2, "dist/assets")));
-    server_api_default.use("/assets", express2.static(path2.join(__dirname2, "public/assets")));
-    server_api_default.use(express2.static(path2.join(__dirname2, "dist")));
-    server_api_default.use(express2.static(path2.join(__dirname2, "public")));
+    server_api_default.use("/src/assets", express4.static(path3.join(__dirname2, "src/assets")));
+    server_api_default.use("/assets", express4.static(path3.join(__dirname2, "dist/assets")));
+    server_api_default.use("/assets", express4.static(path3.join(__dirname2, "public/assets")));
+    server_api_default.use(express4.static(path3.join(__dirname2, "dist")));
+    server_api_default.use(express4.static(path3.join(__dirname2, "public")));
     server_api_default.get("*", (_req, res) => {
-      const distIndex = path2.join(__dirname2, "dist", "index.html");
-      if (fs.existsSync(distIndex)) {
+      const distIndex = path3.join(__dirname2, "dist", "index.html");
+      if (fs2.existsSync(distIndex)) {
         res.sendFile(distIndex);
       } else {
-        const publicIndex = path2.join(__dirname2, "index.html");
-        if (fs.existsSync(publicIndex)) {
+        const publicIndex = path3.join(__dirname2, "index.html");
+        if (fs2.existsSync(publicIndex)) {
           res.sendFile(publicIndex);
         } else {
           res.status(404).send("Application build in progress. Please run npm run build.");

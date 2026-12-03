@@ -1,7 +1,12 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { User } from 'firebase/auth';
-import { googleSignIn, logout, isAuthCancellationError } from '../firebase';
-import { LogOut, Mail, CheckCircle2 } from 'lucide-react';
+import {
+  googleSignIn,
+  logout,
+  isAuthCancellationError,
+  subscribeTokenStatus,
+} from '../firebase';
+import { LogOut, Mail, CheckCircle2, RefreshCw } from 'lucide-react';
 
 interface GoogleSignInButtonProps {
   user: User | null;
@@ -14,14 +19,21 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   onAuthChange,
   lang = 'bn',
 }) => {
-  const [loading, setLoading] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [hasGmailToken, setHasGmailToken] = useState<boolean>(false);
 
-  const handleSignIn = async () => {
+  useEffect(() => {
+    return subscribeTokenStatus((valid) => {
+      setHasGmailToken(valid);
+    });
+  }, []);
+
+  const handleSignIn = async (forceConsent = false) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await googleSignIn();
+      const res = await googleSignIn(forceConsent);
       if (res) {
         onAuthChange(res.user);
       }
@@ -51,37 +63,65 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
 
   if (user) {
     return (
-      <div className="flex items-center gap-2.5 bg-slate-900/90 border border-emerald-500/30 px-3 py-1.5 rounded-full shadow-inner">
-        {user.photoURL ? (
-          <img
-            src={user.photoURL}
-            alt={user.displayName || 'Google User'}
-            className="w-7 h-7 rounded-full ring-2 ring-emerald-500/40 object-cover"
-          />
-        ) : (
-          <div className="w-7 h-7 rounded-full bg-emerald-700 flex items-center justify-center text-xs font-bold text-white">
-            {user.email?.charAt(0).toUpperCase() || 'U'}
-          </div>
-        )}
-        <div className="flex flex-col text-left">
-          <div className="flex items-center gap-1">
-            <span className="text-xs font-semibold text-slate-100 max-w-[120px] sm:max-w-[160px] truncate">
-              {user.displayName || user.email?.split('@')[0]}
-            </span>
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-          </div>
-          <span className="text-[10px] text-slate-400 flex items-center gap-1">
-            <Mail className="w-2.5 h-2.5 text-red-400" />
-            {lang === 'bn' ? 'Gmail সংযুক্ত' : 'Gmail Connected'}
-          </span>
-        </div>
-        <button
-          onClick={handleSignOut}
-          title={lang === 'bn' ? 'সাইন আউট' : 'Sign Out'}
-          className="ml-1 p-1.5 rounded-full hover:bg-slate-800 text-slate-400 hover:text-rose-400 transition"
+      <div className="flex flex-col items-end">
+        <div
+          className={`flex items-center gap-2 bg-slate-900/90 border px-3 py-1.5 rounded-full shadow-inner ${
+            hasGmailToken ? 'border-emerald-500/30' : 'border-amber-500/40'
+          }`}
         >
-          <LogOut className="w-3.5 h-3.5" />
-        </button>
+          {user.photoURL ? (
+            <img
+              src={user.photoURL}
+              alt={user.displayName || 'Google User'}
+              className={`w-7 h-7 rounded-full ring-2 object-cover ${
+                hasGmailToken ? 'ring-emerald-500/40' : 'ring-amber-500/40'
+              }`}
+              referrerPolicy="no-referrer"
+            />
+          ) : (
+            <div className="w-7 h-7 rounded-full bg-emerald-700 flex items-center justify-center text-xs font-bold text-white">
+              {user.email?.charAt(0).toUpperCase() || 'U'}
+            </div>
+          )}
+          <div className="flex flex-col text-left">
+            <div className="flex items-center gap-1">
+              <span className="text-xs font-semibold text-slate-100 max-w-[110px] sm:max-w-[150px] truncate">
+                {user.displayName || user.email?.split('@')[0]}
+              </span>
+              {hasGmailToken && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+            </div>
+            {hasGmailToken ? (
+              <span className="text-[10px] text-slate-400 flex items-center gap-1">
+                <Mail className="w-2.5 h-2.5 text-red-400" />
+                {lang === 'bn' ? 'Gmail সংযুক্ত' : 'Gmail Connected'}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleSignIn(true)}
+                disabled={loading}
+                className="text-[10px] font-bold text-amber-400 hover:text-amber-300 flex items-center gap-1 cursor-pointer text-left"
+                title={
+                  lang === 'bn'
+                    ? 'পেজ রিলোডের পর Gmail এক্সেস টোকেন সচল করতে ক্লিক করুন'
+                    : 'Click to reconnect your Gmail access token'
+                }
+              >
+                <RefreshCw className={`w-2.5 h-2.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>{lang === 'bn' ? 'Gmail রিকানেক্ট করুন' : 'Reconnect Gmail'}</span>
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            title={lang === 'bn' ? 'সাইন আউট' : 'Sign Out'}
+            className="ml-1 p-1.5 rounded-full hover:bg-slate-800 text-slate-400 hover:text-rose-400 transition cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        {error && <span className="text-[11px] text-rose-400 mt-1 max-w-[220px] truncate">{error}</span>}
       </div>
     );
   }
@@ -89,7 +129,8 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   return (
     <div className="flex flex-col items-end">
       <button
-        onClick={handleSignIn}
+        type="button"
+        onClick={() => handleSignIn(false)}
         disabled={loading}
         className="gsi-material-button transition-all hover:scale-[1.02] shadow-md shadow-indigo-950/40"
       >
@@ -133,7 +174,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
           </span>
         </div>
       </button>
-      {error && <span className="text-[11px] text-rose-400 mt-1 max-w-[200px] truncate">{error}</span>}
+      {error && <span className="text-[11px] text-rose-400 mt-1 max-w-[220px] truncate">{error}</span>}
     </div>
   );
 };

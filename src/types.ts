@@ -158,12 +158,32 @@ export interface RateLimitHistoryPoint {
   limit: number;
 }
 
+export interface StripeHeaderTelemetry {
+  active: boolean;
+  headerSource: 'stripe_live_headers' | 'stripe_api_probe' | 'simulation' | 'error';
+  endpoint: string;
+  httpStatus: number;
+  latencyMs: number;
+  polledAt: string;
+  requestId?: string | null;
+  stripeVersion?: string | null;
+  rateLimitHeaderLimit?: number | null;
+  rateLimitHeaderRemaining?: number | null;
+  rateLimitHeaderReset?: string | null;
+  retryAfter?: string | null;
+  shouldRetry?: string | null;
+  headers: Record<string, string>;
+  error?: string | null;
+}
+
 export interface RateLimitStatus {
   success: boolean;
   currentPerSecond: number;
   limitPerSecond: number;
+  requestsRemainingPerSecond: number;
   currentPerMinute: number;
   limitPerMinute: number;
+  requestsRemainingPerMinute: number;
   hourlyUsage: number;
   totalRequestsTracked: number;
   rateUsagePercentSec: number;
@@ -175,7 +195,17 @@ export interface RateLimitStatus {
   isLiveMode: boolean;
   safetyGuardActive: boolean;
   recentHistory: RateLimitHistoryPoint[];
+  stripeProbe?: StripeHeaderTelemetry;
   lastUpdated: string;
+}
+
+export interface ExchangeRatesResponse {
+  success: boolean;
+  base: string;
+  rates: Record<string, number>;
+  source: 'live_api' | 'cached' | 'fallback';
+  fetchedAt: string;
+  nextUpdateUtc?: string;
 }
 
 export interface SystemHealthMemory {
@@ -270,3 +300,75 @@ export interface SystemHealthResponse {
   timestamp: string;
 }
 
+export interface UsdtNetworkMeta {
+  id: string;
+  name: string;
+  shortName: string;
+  family: 'tron' | 'evm';
+  tokenSymbol: string;
+  contractAddress: string;
+  decimals: number;
+  chainId?: number;
+  isTestnet: boolean;
+  nativeSymbol: string;
+  explorerTxBase: string;
+  explorerAddressBase: string;
+}
+
+export interface CustomGatewayKeyMeta {
+  id: string;
+  name: string;
+  mode: 'live' | 'test';
+  maskedKey: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  requestCount: number;
+}
+
+export interface MerchantUsdtWallets {
+  tronAddress: string;
+  evmAddress: string;
+  defaultWebhookUrl: string;
+}
+
+export interface UsdtInvoiceItem {
+  id: string;
+  orderId: string;
+  amountUsdt: number;
+  network: string;
+  networkName: string;
+  contractAddress: string;
+  recipientAddress: string;
+  customerEmail: string;
+  description: string;
+  callbackUrl?: string;
+  status: 'pending' | 'paid' | 'underpaid' | 'expired';
+  paymentUri: string;
+  explorerAddressUrl: string;
+  txHash?: string;
+  fromAddress?: string;
+  verifiedAmountUsdt?: number;
+  confirmations?: number;
+  blockNumber?: number;
+  webhookStatus?: 'not_configured' | 'delivered' | 'failed' | 'blocked_ssrf';
+  createdAt: string;
+  paidAt?: string;
+  expiresAt: string;
+}
+
+export interface UsdtVerificationResponse {
+  verified: boolean;
+  status: 'confirmed' | 'underpaid' | 'recipient_mismatch' | 'not_usdt_transfer' | 'failed_on_chain' | 'not_found' | 'rpc_error';
+  network: string;
+  networkName: string;
+  txHash: string;
+  fromAddress?: string;
+  toAddress?: string;
+  amountUsdt?: number;
+  contractAddress?: string;
+  blockNumber?: number;
+  confirmations?: number;
+  timestampIso?: string;
+  explorerUrl: string;
+  message: string;
+}

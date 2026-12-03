@@ -2,6 +2,7 @@ import React from 'react';
 import { Mail, AlertCircle, ShieldAlert, X } from 'lucide-react';
 import { PaymentReceiptEmailData } from '../services/gmail';
 import { getSavedReceiptTemplate, interpolateVariables } from '../services/receiptTemplate';
+import { formatStripeMinorAmount } from '../utils/currency';
 
 interface ConfirmEmailModalProps {
   isOpen: boolean;
@@ -9,6 +10,7 @@ interface ConfirmEmailModalProps {
   onConfirm: () => void;
   onCancel: () => void;
   isSending: boolean;
+  hasGmailToken?: boolean;
   lang?: 'bn' | 'en';
 }
 
@@ -18,11 +20,12 @@ export const ConfirmEmailModal: React.FC<ConfirmEmailModalProps> = ({
   onConfirm,
   onCancel,
   isSending,
+  hasGmailToken = true,
   lang = 'bn',
 }) => {
   if (!isOpen || !data) return null;
 
-  const formattedAmount = (data.amount / (data.currency.toUpperCase() === 'JPY' ? 1 : 100)).toFixed(2);
+  const formattedAmount = formatStripeMinorAmount(data.amount, data.currency);
   const cur = data.currency.toUpperCase();
 
   return (
@@ -92,6 +95,17 @@ export const ConfirmEmailModal: React.FC<ConfirmEmailModalProps> = ({
           </div>
         </div>
 
+        {!hasGmailToken && (
+          <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-xl p-3 flex gap-2.5 text-xs text-indigo-200">
+            <AlertCircle className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+            <div>
+              {lang === 'bn'
+                ? 'সক্রিয় Gmail অ্যাক্সেস টোকেন পাওয়া যায়নি। নিচের বাটনে ক্লিক করলে Google অনুমোদন পপ-আপ খুলে টোকেন সচল হয়ে সাথে সাথে ইমেইল পাঠানো হবে।'
+                : 'No active Gmail access token in this tab. Clicking send will open the Google permission popup and dispatch the email immediately.'}
+            </div>
+          </div>
+        )}
+
         <div className="flex items-center justify-end gap-3 pt-2">
           <button
             type="button"
@@ -105,7 +119,7 @@ export const ConfirmEmailModal: React.FC<ConfirmEmailModalProps> = ({
             type="button"
             onClick={onConfirm}
             disabled={isSending}
-            className="px-5 py-2 text-xs font-bold rounded-lg bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white shadow-lg shadow-indigo-600/30 flex items-center gap-1.5 transition"
+            className="px-5 py-2 text-xs font-bold rounded-lg bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white shadow-lg shadow-indigo-600/30 flex items-center gap-1.5 transition cursor-pointer"
           >
             {isSending ? (
               <>
@@ -115,7 +129,15 @@ export const ConfirmEmailModal: React.FC<ConfirmEmailModalProps> = ({
             ) : (
               <>
                 <Mail className="w-3.5 h-3.5" />
-                <span>{lang === 'bn' ? 'হ্যাঁ, ইমেইল পাঠান' : 'Yes, Send Email'}</span>
+                <span>
+                  {!hasGmailToken
+                    ? lang === 'bn'
+                      ? 'Gmail সংযুক্ত করে পাঠান'
+                      : 'Connect Gmail & Send'
+                    : lang === 'bn'
+                    ? 'হ্যাঁ, ইমেইল পাঠান'
+                    : 'Yes, Send Email'}
+                </span>
               </>
             )}
           </button>

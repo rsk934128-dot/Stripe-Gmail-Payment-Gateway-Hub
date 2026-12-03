@@ -1,7 +1,27 @@
-import React, { useState } from 'react';
-import { CreditCard, DollarSign, Send, ShieldCheck, CheckCircle2, XCircle, AlertCircle, Sparkles, Mail, RefreshCw, Copy, Check } from 'lucide-react';
-import { PaymentSimulationResult } from '../types';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  CreditCard,
+  ShieldCheck,
+  CheckCircle2,
+  XCircle,
+  Sparkles,
+  Mail,
+  RefreshCw,
+  Copy,
+  Check,
+  ArrowLeftRight,
+  Globe,
+} from 'lucide-react';
+import { PaymentSimulationResult, ExchangeRatesResponse } from '../types';
 import { PaymentReceiptEmailData } from '../services/gmail';
+import {
+  GLOBAL_CURRENCIES,
+  getCurrencyDefinition,
+  isZeroDecimalCurrency,
+  toStripeMinorUnits,
+  formatMajorAmount,
+  formatStripeMinorAmount,
+} from '../utils/currency';
 import paymentFlowDiagram from '../assets/images/payment_flow_diagram_1790806964488.jpg';
 
 interface PaymentSimulatorTabProps {
@@ -21,6 +41,21 @@ const TEST_CARDS = [
   { label: 'Incorrect CVC (ভুল সিভিভি)', number: '4000 0000 0000 0127', exp: '11/27', cvc: '000', type: 'fail', note: 'Incorrect CVC check' },
 ];
 
+const FALLBACK_USD_RATES: Record<string, number> = {
+  USD: 1,
+  EUR: 0.921,
+  GBP: 0.789,
+  BDT: 119.5,
+  JPY: 154.2,
+  INR: 84.35,
+  CAD: 1.392,
+  AUD: 1.531,
+  SGD: 1.341,
+  CHF: 0.882,
+  AED: 3.6725,
+  KRW: 1388,
+};
+
 export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
   manualSecretKey,
   onDispatchReceiptModal,
@@ -31,7 +66,15 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
   const [currency, setCurrency] = useState<string>('usd');
   const [customerEmail, setCustomerEmail] = useState<string>('customer@example.com');
   const [description, setDescription] = useState<string>('Premium Pro Subscription Payment');
-  
+
+  // Real-Time Currency Conversion Widget State
+  const [fxRates, setFxRates] = useState<Record<string, number>>(FALLBACK_USD_RATES);
+  const [fxSource, setFxSource] = useState<'live_api' | 'cached' | 'fallback'>('fallback');
+  const [fxUpdatedAt, setFxUpdatedAt] = useState<string>('');
+  const [fxLoading, setFxLoading] = useState<boolean>(false);
+  const [autoConvertOnSwitch, setAutoConvertOnSwitch] = useState<boolean>(true);
+  const [compareCurrency, setCompareCurrency] = useState<string>('bdt');
+
   // Card Details State
   const [cardNumber, setCardNumber] = useState<string>('4242 4242 4242 4242');
   const [cardExpiry, setCardExpiry] = useState<string>('12/28');
@@ -47,6 +90,77 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
   const [result, setResult] = useState<PaymentSimulationResult | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
 
+  const activeCurrencyDef = useMemo(() => getCurrencyDefinition(currency), [currency]);
+  const minorUnitAmount = useMemo(() => toStripeMinorUnits(amount, currency), [amount, currency]);
+
+  const fetchExchangeRates = useCallback(async (forceRefresh = false) => {
+    setFxLoading(true);
+    try {
+      const res = await fetch(`/api/exchange-rates?base=USD${forceRefresh ? '&refresh=true' : ''}`);
+      if (res.ok) {
+        const data: ExchangeRatesResponse = await res.json();
+        if (data.success && data.rates) {
+          setFxRates((prev) => ({ ...prev, ...data.rates }));
+          setFxSource(data.source);
+          setFxUpdatedAt(data.fetchedAt);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load exchange rates:', err);
+    } finally {
+      setFxLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchExchangeRates(false);
+  }, [fetchExchangeRates]);
+
+  const convertAmountBetween = useCallback(
+    (value: number, fromCode: string, toCode: string): number => {
+      const fromKey = fromCode.toUpperCase();
+      const toKey = toCode.toUpperCase();
+      if (fromKey === toKey) return value;
+      const fromRate = fxRates[fromKey] || 1;
+      const toRate = fxRates[toKey] || 1;
+      const usdVal = value / fromRate;
+      const converted = usdVal * toRate;
+      const zeroDec = isZeroDecimalCurrency(toCode);
+      const rounded = zeroDec ? Math.round(converted) : Math.round(converted * 100) / 100;
+      return Math.max(zeroDec ? 1 : 0.5, rounded);
+    },
+    [fxRates]
+  );
+
+  const handleCurrencyChange = (nextCurrencyCode: string) => {
+    const nextCode = nextCurrencyCode.toLowerCase();
+    if (nextCode === currency) return;
+
+    if (autoConvertOnSwitch) {
+      const converted = convertAmountBetween(amount || 1, currency, nextCode);
+      setAmount(converted);
+    } else if (isZeroDecimalCurrency(nextCode)) {
+      setAmount(Math.max(1, Math.round(amount || 1)));
+    }
+
+    if (nextCode === compareCurrency) {
+      setCompareCurrency(currency);
+    }
+    setCurrency(nextCode);
+  };
+
+  const handleSwapWithCompare = () => {
+    const prevActive = currency;
+    const prevCompare = compareCurrency;
+    if (autoConvertOnSwitch) {
+      setAmount(convertAmountBetween(amount || 1, prevActive, prevCompare));
+    } else if (isZeroDecimalCurrency(prevCompare)) {
+      setAmount(Math.max(1, Math.round(amount || 1)));
+    }
+    setCurrency(prevCompare);
+    setCompareCurrency(prevActive);
+  };
+
   const applyTestCard = (card: typeof TEST_CARDS[0]) => {
     setCardNumber(card.number);
     setCardExpiry(card.exp);
@@ -57,6 +171,8 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
     e.preventDefault();
     setLoading(true);
     setResult(null);
+
+    const stripeAmountMinor = toStripeMinorUnits(amount, currency);
 
     try {
       const headers: Record<string, string> = {
@@ -71,7 +187,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         method: 'POST',
         headers,
         body: JSON.stringify({
-          amount: Math.round(amount * 100),
+          amount: stripeAmountMinor,
           currency,
           description,
           customerEmail,
@@ -87,8 +203,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
       const sanitizedNum = cardNumber.replace(/\s+/g, '');
 
       if (sanitizedNum === '4000002760003184') {
-        // Requires 3DS
-        setPendingIntent(intentData);
+        setPendingIntent({ ...intentData, submittedMinorAmount: stripeAmountMinor, submittedMajorAmount: amount, submittedCurrency: currency });
         setShow3dsModal(true);
         setLoading(false);
         return;
@@ -102,6 +217,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
           body: JSON.stringify({
             id: simId,
             amount,
+            amountRaw: stripeAmountMinor,
             currency,
             status: 'requires_payment_method',
             customerEmail,
@@ -116,7 +232,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         setResult({
           paymentIntentId: simId,
           clientSecret: intentData.clientSecret || '',
-          amount: Math.round(amount * 100),
+          amount: stripeAmountMinor,
           currency,
           customerEmail,
           description,
@@ -137,6 +253,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
           body: JSON.stringify({
             id: simId,
             amount,
+            amountRaw: stripeAmountMinor,
             currency,
             status: 'requires_payment_method',
             customerEmail,
@@ -151,7 +268,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         setResult({
           paymentIntentId: simId,
           clientSecret: intentData.clientSecret || '',
-          amount: Math.round(amount * 100),
+          amount: stripeAmountMinor,
           currency,
           customerEmail,
           description,
@@ -172,6 +289,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
           body: JSON.stringify({
             id: simId,
             amount,
+            amountRaw: stripeAmountMinor,
             currency,
             status: 'canceled',
             customerEmail,
@@ -186,7 +304,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         setResult({
           paymentIntentId: simId,
           clientSecret: intentData.clientSecret || '',
-          amount: Math.round(amount * 100),
+          amount: stripeAmountMinor,
           currency,
           customerEmail,
           description,
@@ -207,6 +325,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
           body: JSON.stringify({
             id: simId,
             amount,
+            amountRaw: stripeAmountMinor,
             currency,
             status: 'requires_payment_method',
             customerEmail,
@@ -221,7 +340,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         setResult({
           paymentIntentId: simId,
           clientSecret: intentData.clientSecret || '',
-          amount: Math.round(amount * 100),
+          amount: stripeAmountMinor,
           currency,
           customerEmail,
           description,
@@ -238,7 +357,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
       const newResult: PaymentSimulationResult = {
         paymentIntentId: intentData.paymentIntentId || 'pi_sim_' + Math.random().toString(36).substring(2, 10),
         clientSecret: intentData.clientSecret || '',
-        amount: Math.round(amount * 100),
+        amount: stripeAmountMinor,
         currency,
         customerEmail,
         description,
@@ -253,6 +372,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         body: JSON.stringify({
           id: newResult.paymentIntentId,
           amount,
+          amountRaw: stripeAmountMinor,
           currency,
           status: 'succeeded',
           customerEmail,
@@ -270,7 +390,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         onDispatchReceiptModal({
           recipientEmail: customerEmail,
           customerName: cardName,
-          amount: Math.round(amount * 100),
+          amount: stripeAmountMinor,
           currency,
           paymentIntentId: newResult.paymentIntentId,
           description,
@@ -281,7 +401,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
       setResult({
         paymentIntentId: 'pi_error',
         clientSecret: '',
-        amount: Math.round(amount * 100),
+        amount: stripeAmountMinor,
         currency,
         customerEmail,
         description,
@@ -298,26 +418,52 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
     setShow3dsModal(false);
     if (!pendingIntent) return;
 
+    const stripeAmountMinor = pendingIntent.submittedMinorAmount ?? toStripeMinorUnits(amount, currency);
+    const activeCur = pendingIntent.submittedCurrency ?? currency;
+    const majorAmt = pendingIntent.submittedMajorAmount ?? amount;
+
     if (success) {
       const newResult: PaymentSimulationResult = {
         paymentIntentId: pendingIntent.paymentIntentId,
         clientSecret: pendingIntent.clientSecret,
-        amount: Math.round(amount * 100),
-        currency,
+        amount: stripeAmountMinor,
+        currency: activeCur,
         customerEmail,
         description,
         status: 'succeeded',
         createdAt: new Date().toISOString(),
         isSimulation: pendingIntent.isSimulation,
       };
+
+      fetch('/api/payment-intents/record', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(manualSecretKey ? { 'x-stripe-secret-key': manualSecretKey.trim() } : {}),
+        },
+        body: JSON.stringify({
+          id: pendingIntent.paymentIntentId,
+          amount: majorAmt,
+          amountRaw: stripeAmountMinor,
+          currency: activeCur,
+          status: 'succeeded',
+          customerEmail,
+          customerName: cardName,
+          description,
+          cardBrand: 'visa',
+          cardLast4: '3184',
+          receiptUrl: `https://pay.stripe.com/receipts/test_${pendingIntent.paymentIntentId}`,
+        }),
+      }).catch(() => {});
+
       setResult(newResult);
 
       if (autoSendGmail && onDispatchReceiptModal) {
         onDispatchReceiptModal({
           recipientEmail: customerEmail,
           customerName: cardName,
-          amount: Math.round(amount * 100),
-          currency,
+          amount: stripeAmountMinor,
+          currency: activeCur,
           paymentIntentId: pendingIntent.paymentIntentId,
           description,
           status: 'succeeded',
@@ -327,8 +473,8 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
       setResult({
         paymentIntentId: pendingIntent.paymentIntentId,
         clientSecret: pendingIntent.clientSecret,
-        amount: Math.round(amount * 100),
-        currency,
+        amount: stripeAmountMinor,
+        currency: activeCur,
         customerEmail,
         description,
         status: 'failed',
@@ -346,6 +492,13 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const compareDef = getCurrencyDefinition(compareCurrency);
+  const compareConverted = convertAmountBetween(amount || 0, currency, compareCurrency);
+  const directRate =
+    Math.round(
+      (((fxRates[compareCurrency.toUpperCase()] || 1) / (fxRates[currency.toUpperCase()] || 1)) * 10000)
+    ) / 10000;
+
   return (
     <div className="space-y-6 text-left max-w-5xl mx-auto">
       {/* Header */}
@@ -357,8 +510,8 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             {lang === 'bn'
-              ? 'নিরাপদ টেস্ট কার্ড এবং রিয়েল-টাইম PaymentIntent প্রসেসিং সিমুলেশন'
-              : 'Simulate payments safely using official Stripe test cards and PaymentIntent flows'}
+              ? 'নিরাপদ টেস্ট কার্ড, গ্লোবাল কারেন্সি কনভার্শন এবং রিয়েল-টাইম PaymentIntent সিমুলেশন'
+              : 'Simulate global multi-currency payments safely using Stripe test cards and live FX conversion'}
           </p>
         </div>
       </div>
@@ -397,6 +550,143 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         </div>
       </div>
 
+      {/* ========================================================================= */}
+      {/* REAL-TIME GLOBAL CURRENCY CONVERSION WIDGET */}
+      {/* ========================================================================= */}
+      <section className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Globe className="w-4 h-4 text-cyan-400" />
+                {lang === 'bn'
+                  ? 'রিয়েল-টাইম গ্লোবাল কারেন্সি কনভার্শন উইজেট'
+                  : 'Real-Time Global Currency Conversion Widget'}
+              </h3>
+              <span
+                className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded ${
+                  fxSource === 'live_api'
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : fxSource === 'cached'
+                    ? 'bg-cyan-500/15 text-cyan-300'
+                    : 'bg-amber-500/15 text-amber-300'
+                }`}
+              >
+                {fxSource === 'live_api' ? 'Live FX' : fxSource === 'cached' ? 'Cached FX' : 'Baseline FX'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              {lang === 'bn'
+                ? 'পেমেন্ট অ্যামাউন্ট টেস্ট করার সময় যেকোনো গ্লোবাল কারেন্সিতে তাৎক্ষণিক রূপান্তর ও টগল করুন।'
+                : 'Toggle between global currencies and preview real-time converted values and exact Stripe minor-unit payloads.'}
+              {fxUpdatedAt && (
+                <span className="text-slate-500 font-mono ml-2">
+                  • {new Date(fxUpdatedAt).toLocaleTimeString()}
+                </span>
+              )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label className="flex items-center gap-2 text-xs text-slate-300 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 cursor-pointer select-none whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={autoConvertOnSwitch}
+                onChange={(e) => setAutoConvertOnSwitch(e.target.checked)}
+                className="w-3.5 h-3.5 rounded text-indigo-500 bg-slate-900 border-slate-700 cursor-pointer"
+              />
+              <span>{lang === 'bn' ? 'টগলে অ্যামাউন্ট কনভার্ট' : 'Convert amount on switch'}</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={() => fetchExchangeRates(true)}
+              disabled={fxLoading}
+              className="px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-cyan-400 ${fxLoading ? 'animate-spin' : ''}`} />
+              <span>{lang === 'bn' ? 'রেট আপডেট' : 'Refresh FX'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Quick Global Currency Toggle Grid */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
+          {GLOBAL_CURRENCIES.map((cur) => {
+            const isSelected = currency === cur.code;
+            const convertedVal = convertAmountBetween(amount || 0, currency, cur.code);
+            return (
+              <button
+                key={cur.code}
+                type="button"
+                onClick={() => handleCurrencyChange(cur.code)}
+                className={`p-2.5 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between ${
+                  isSelected
+                    ? 'bg-indigo-600/20 border-indigo-500 text-white'
+                    : 'bg-slate-950 border-slate-800 hover:border-slate-700 text-slate-300'
+                }`}
+              >
+                <div className="flex items-center justify-between text-xs font-bold">
+                  <span className="flex items-center gap-1">
+                    <span className="text-[10px] font-mono text-slate-500">{cur.flag}</span>
+                    <span>{cur.label}</span>
+                  </span>
+                  <span className="font-mono text-slate-400">{cur.symbol.trim()}</span>
+                </div>
+                <div className="font-mono text-xs tabular-nums mt-1 truncate text-emerald-300 font-semibold">
+                  {cur.symbol.trim()}{' '}
+                  {formatMajorAmount(isSelected ? amount || 0 : convertedVal, cur.code)}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Live Pair Conversion & Stripe Minor-Unit Readout */}
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-mono font-bold text-slate-200 tabular-nums">
+              {activeCurrencyDef.symbol.trim()} {formatMajorAmount(amount || 0, currency)} {activeCurrencyDef.label}
+            </span>
+            <button
+              type="button"
+              onClick={handleSwapWithCompare}
+              className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-indigo-300 hover:text-white transition cursor-pointer"
+              title={lang === 'bn' ? 'কারেন্সি অদলবদল করুন' : 'Swap currencies'}
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono font-bold text-cyan-300 tabular-nums">
+              ≈ {compareDef.symbol.trim()} {formatMajorAmount(compareConverted, compareCurrency)} {compareDef.label}
+            </span>
+            <select
+              value={compareCurrency}
+              onChange={(e) => setCompareCurrency(e.target.value)}
+              className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500 uppercase"
+            >
+              {GLOBAL_CURRENCIES.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.label} ({c.symbol.trim()})
+                </option>
+              ))}
+            </select>
+            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+              (1 {activeCurrencyDef.label} = {directRate} {compareDef.label})
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400 tabular-nums border-t md:border-t-0 pt-2 md:pt-0 border-slate-800">
+            <span>Stripe Payload:</span>
+            <span className="bg-slate-900 border border-slate-800 px-2 py-0.5 rounded text-emerald-300 font-semibold">
+              amount: {minorUnitAmount}, currency: &quot;{currency}&quot;
+            </span>
+            {activeCurrencyDef.decimals === 0 && (
+              <span className="text-amber-300 font-semibold">(Zero-Decimal)</span>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Preset Test Cards Quick Selection */}
       <div className="space-y-2">
         <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
@@ -409,7 +699,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
               key={c.number}
               type="button"
               onClick={() => applyTestCard(c)}
-              className={`p-2 rounded-xl text-left border transition text-xs flex flex-col justify-between ${
+              className={`p-2 rounded-xl text-left border transition text-xs flex flex-col justify-between cursor-pointer ${
                 cardNumber.replace(/\s+/g, '') === c.number.replace(/\s+/g, '')
                   ? 'bg-indigo-600/20 border-indigo-500 text-white shadow-md'
                   : 'bg-slate-900/80 border-slate-800 hover:border-slate-700 text-slate-400 hover:text-slate-200'
@@ -432,14 +722,18 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
                   {lang === 'bn' ? 'অ্যামাউন্ট (Amount)' : 'Amount'}
                 </label>
                 <div className="relative">
-                  <span className="absolute left-3 top-2.5 text-slate-400 text-sm font-semibold">$</span>
+                  <span className="absolute left-3 top-2.5 text-slate-400 text-sm font-semibold font-mono">
+                    {activeCurrencyDef.symbol.trim()}
+                  </span>
                   <input
                     type="number"
                     min="1"
-                    step="0.5"
+                    step={activeCurrencyDef.decimals === 0 ? '1' : '0.01'}
                     value={amount}
-                    onChange={(e) => setAmount(Number(e.target.value))}
-                    className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl pl-8 pr-3 py-2 text-sm text-white font-mono focus:outline-none"
+                    onChange={(e) => setAmount(Math.max(0, Number(e.target.value)))}
+                    className={`w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl ${
+                      activeCurrencyDef.symbol.trim().length > 2 ? 'pl-12' : activeCurrencyDef.symbol.trim().length > 1 ? 'pl-10' : 'pl-8'
+                    } pr-3 py-2 text-sm text-white font-mono tabular-nums focus:outline-none`}
                     required
                   />
                 </div>
@@ -451,15 +745,14 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
                 </label>
                 <select
                   value={currency}
-                  onChange={(e) => setCurrency(e.target.value)}
+                  onChange={(e) => handleCurrencyChange(e.target.value)}
                   className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-sm text-white focus:outline-none uppercase font-semibold"
                 >
-                  <option value="usd">USD ($)</option>
-                  <option value="eur">EUR (€)</option>
-                  <option value="gbp">GBP (£)</option>
-                  <option value="cad">CAD ($)</option>
-                  <option value="bdt">BDT (৳)</option>
-                  <option value="jpy">JPY (¥)</option>
+                  {GLOBAL_CURRENCIES.map((cur) => (
+                    <option key={cur.code} value={cur.code}>
+                      {cur.label} ({cur.symbol.trim()}) — {lang === 'bn' ? cur.nameBn : cur.name}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -566,7 +859,11 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
               ) : (
                 <>
                   <ShieldCheck className="w-4 h-4" />
-                  {lang === 'bn' ? `পেমেন্ট সম্পন্ন করুন ($${amount} ${currency.toUpperCase()})` : `Simulate Payment ($${amount} ${currency.toUpperCase()})`}
+                  <span className="font-mono tabular-nums">
+                    {lang === 'bn'
+                      ? `পেমেন্ট সম্পন্ন করুন (${activeCurrencyDef.symbol.trim()} ${formatMajorAmount(amount, currency)} ${currency.toUpperCase()})`
+                      : `Simulate Payment (${activeCurrencyDef.symbol.trim()} ${formatMajorAmount(amount, currency)} ${currency.toUpperCase()})`}
+                  </span>
                 </>
               )}
             </button>
@@ -582,8 +879,8 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
               <span className="text-xs uppercase font-extrabold tracking-widest text-indigo-300">
                 Stripe Test Card
               </span>
-              <span className="text-xs font-bold text-white bg-slate-800/80 px-2 py-0.5 rounded-md border border-slate-700">
-                {currency.toUpperCase()}
+              <span className="text-xs font-bold font-mono text-white bg-slate-800/80 px-2 py-0.5 rounded-md border border-slate-700">
+                {activeCurrencyDef.symbol.trim()} {currency.toUpperCase()}
               </span>
             </div>
 
@@ -656,6 +953,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
                       {result.paymentIntentId}
                     </span>
                     <button
+                      type="button"
                       onClick={() => copyToClipboard(result.paymentIntentId)}
                       className="p-1 hover:text-white text-slate-400"
                     >
@@ -666,8 +964,9 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
 
                 <div className="flex justify-between p-2">
                   <span className="text-slate-400">{lang === 'bn' ? 'অ্যামাউন্ট:' : 'Amount:'}</span>
-                  <span className="font-bold text-emerald-400">
-                    {(result.amount / 100).toFixed(2)} {result.currency.toUpperCase()}
+                  <span className="font-bold font-mono tabular-nums text-emerald-400">
+                    {getCurrencyDefinition(result.currency).symbol.trim()}{' '}
+                    {formatStripeMinorAmount(result.amount, result.currency)} {result.currency.toUpperCase()}
                   </span>
                 </div>
               </div>

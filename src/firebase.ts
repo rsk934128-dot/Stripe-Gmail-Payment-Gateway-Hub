@@ -20,20 +20,69 @@ export const GMAIL_SCOPES = [
   'https://www.googleapis.com/auth/gmail.modify',
 ];
 
-const provider = new GoogleAuthProvider();
-GMAIL_SCOPES.forEach((scope) => provider.addScope(scope));
+function buildGoogleProvider(forceConsent: boolean): GoogleAuthProvider {
+  const p = new GoogleAuthProvider();
+  GMAIL_SCOPES.forEach((scope) => p.addScope(scope));
+  p.setCustomParameters({
+    prompt: forceConsent ? 'consent' : 'select_account',
+  });
+  return p;
+}
 
-const TOKEN_STORAGE_KEY = 'stripe_hub_google_access_token';
+const LEGACY_TOKEN_STORAGE_KEY = 'stripe_hub_google_access_token';
+const TOKEN_TTL_MS = 50 * 60 * 1000; // Refresh safety margin before 60m Google OAuth expiry
 
-// Retrieve cached access token from memory or browser storage
-let cachedAccessToken: string | null = null;
+// Clear any legacy Web Storage OAuth tokens; access tokens are kept strictly in memory.
 try {
   if (typeof window !== 'undefined') {
-    cachedAccessToken = sessionStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
   }
 } catch (_e) {}
 
+let cachedAccessToken: string | null = null;
+let cachedTokenExpiresAt = 0;
 let isSigningIn = false;
+
+const tokenListeners = new Set<(hasToken: boolean) => void>();
+
+export const hasValidAccessToken = (): boolean => {
+  return Boolean(cachedAccessToken && Date.now() < cachedTokenExpiresAt);
+};
+
+function notifyTokenListeners() {
+  const valid = hasValidAccessToken();
+  tokenListeners.forEach((cb) => {
+    try {
+      cb(valid);
+    } catch (_e) {}
+  });
+}
+
+export const subscribeTokenStatus = (listener: (hasToken: boolean) => void): (() => void) => {
+  tokenListeners.add(listener);
+  listener(hasValidAccessToken());
+  return () => {
+    tokenListeners.delete(listener);
+  };
+};
+
+export const clearAccessToken = () => {
+  cachedAccessToken = null;
+  cachedTokenExpiresAt = 0;
+  notifyTokenListeners();
+};
+
+export const setAccessToken = (token: string | null) => {
+  if (token && token.trim()) {
+    cachedAccessToken = token.trim();
+    cachedTokenExpiresAt = Date.now() + TOKEN_TTL_MS;
+  } else {
+    cachedAccessToken = null;
+    cachedTokenExpiresAt = 0;
+  }
+  notifyTokenListeners();
+};
 
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
@@ -45,19 +94,10 @@ export const initAuth = (
       async (user: User | null) => {
         try {
           if (user) {
-            let token = cachedAccessToken;
-            if (!token && typeof window !== 'undefined') {
-              token = sessionStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(TOKEN_STORAGE_KEY);
-            }
-            if (token) {
-              cachedAccessToken = token;
-              if (onAuthSuccess) onAuthSuccess(user, token);
-            } else {
-              // Firebase user exists; pass empty token to maintain login UI state
-              if (onAuthSuccess) onAuthSuccess(user, '');
-            }
+            const activeToken = hasValidAccessToken() ? cachedAccessToken : '';
+            if (onAuthSuccess) onAuthSuccess(user, activeToken || '');
           } else {
-            cachedAccessToken = null;
+            clearAccessToken();
             if (onAuthFailure) onAuthFailure();
           }
         } catch (innerErr) {
@@ -66,6 +106,7 @@ export const initAuth = (
       },
       (err) => {
         console.warn('onAuthStateChanged error:', err);
+        clearAccessToken();
         if (onAuthFailure) onAuthFailure();
       }
     );
@@ -88,36 +129,30 @@ export const isAuthCancellationError = (error: any): boolean => {
   );
 };
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
+export const googleSignIn = async (
+  forceConsent: boolean = false
+): Promise<{ user: User; accessToken: string } | null> => {
   if (isSigningIn) {
     return null;
   }
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const shouldPromptConsent = forceConsent || Boolean(auth.currentUser);
+    const result = await signInWithPopup(auth, buildGoogleProvider(shouldPromptConsent));
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    
-    let token = credential?.accessToken || null;
-    if (!token && result.user) {
-      try {
-        token = await result.user.getIdToken();
-      } catch (_idTokenErr) {
-        token = '';
-      }
+    const oauthAccessToken = credential?.accessToken || null;
+
+    if (!oauthAccessToken) {
+      clearAccessToken();
+      throw new Error(
+        'Google সাইন-ইন হয়েছে কিন্তু Gmail অনুমতি টোকেন পাওয়া যায়নি। অনুগ্রহ করে "Allow / অনুমতি দিন" সিলেক্ট করে পুনরায় চেষ্টা করুন।'
+      );
     }
 
-    cachedAccessToken = token;
-    try {
-      if (typeof window !== 'undefined' && token) {
-        sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-        localStorage.setItem(TOKEN_STORAGE_KEY, token);
-      }
-    } catch (_e) {}
-
-    return { user: result.user, accessToken: token || '' };
+    setAccessToken(oauthAccessToken);
+    return { user: result.user, accessToken: oauthAccessToken };
   } catch (error: any) {
     if (isAuthCancellationError(error)) {
-      // User closed or dismissed the popup; handle gracefully without console.error
       return null;
     }
 
@@ -137,11 +172,11 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
 
 export const logout = async (): Promise<void> => {
   try {
-    cachedAccessToken = null;
+    clearAccessToken();
     try {
       if (typeof window !== 'undefined') {
-        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
+        sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+        localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
       }
     } catch (_e) {}
     await signOut(auth);
@@ -151,30 +186,26 @@ export const logout = async (): Promise<void> => {
 };
 
 export const getAccessToken = async (): Promise<string | null> => {
-  if (cachedAccessToken) return cachedAccessToken;
-  try {
-    if (typeof window !== 'undefined') {
-      const stored = sessionStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(TOKEN_STORAGE_KEY);
-      if (stored) {
-        cachedAccessToken = stored;
-        return stored;
-      }
-    }
-  } catch (_e) {}
+  if (hasValidAccessToken() && cachedAccessToken) {
+    return cachedAccessToken;
+  }
+  if (cachedAccessToken && Date.now() >= cachedTokenExpiresAt) {
+    clearAccessToken();
+  }
   return null;
 };
 
-export const setAccessToken = (token: string | null) => {
-  cachedAccessToken = token;
-  try {
-    if (typeof window !== 'undefined') {
-      if (token) {
-        sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-        localStorage.setItem(TOKEN_STORAGE_KEY, token);
-      } else {
-        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-      }
-    }
-  } catch (_e) {}
+/**
+ * Call ONLY inside a user click handler. Returns an active in-memory Gmail OAuth access token,
+ * or opens the Google consent popup to obtain a fresh one.
+ */
+export const ensureGmailAccessToken = async (): Promise<string> => {
+  const existing = await getAccessToken();
+  if (existing) return existing;
+
+  const signInRes = await googleSignIn(true);
+  if (!signInRes || !signInRes.accessToken) {
+    throw new Error('Gmail অনুমোদন সম্পন্ন হয়নি। অনুগ্রহ করে পুনরায় "Gmail দিয়ে সাইন ইন" ক্লিক করুন।');
+  }
+  return signInRes.accessToken;
 };

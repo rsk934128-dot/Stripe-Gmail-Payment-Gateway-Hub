@@ -17,8 +17,15 @@ import {
   Globe,
   Bot,
   Activity,
+  Coins,
+  Radar,
 } from 'lucide-react';
-import { initAuth } from './firebase';
+import {
+  initAuth,
+  ensureGmailAccessToken,
+  clearAccessToken,
+  subscribeTokenStatus,
+} from './firebase';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { ConfirmEmailModal } from './components/ConfirmEmailModal';
 import { KeyVerifierTab } from './components/KeyVerifierTab';
@@ -31,8 +38,10 @@ import { WebhookStudioTab } from './components/WebhookStudioTab';
 import { GmailInboxTab } from './components/GmailInboxTab';
 import { DeploymentGuideTab } from './components/DeploymentGuideTab';
 import { SystemHealthTab } from './components/SystemHealthTab';
+import { CustomApiUsdtTab } from './components/CustomApiUsdtTab';
+import { AktoTrafficTab } from './components/AktoTrafficTab';
 import { LiveConnectionModal } from './components/LiveConnectionModal';
-import { sendGmailReceipt, PaymentReceiptEmailData } from './services/gmail';
+import { sendGmailReceipt, GmailAuthError, PaymentReceiptEmailData } from './services/gmail';
 import { StripeKeyStatus } from './types';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PWABuilderModal } from './components/PWABuilderModal';
@@ -40,6 +49,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 
 type TabType =
   | 'verifier'
+  | 'usdt-api'
   | 'transactions'
   | 'virtual-card'
   | 'ai-agent'
@@ -47,6 +57,7 @@ type TabType =
   | 'subscriptions'
   | 'webhooks'
   | 'gmail'
+  | 'traffic'
   | 'health'
   | 'deployment';
 
@@ -56,8 +67,9 @@ export default function App() {
   const [pwaModalOpen, setPwaModalOpen] = useState<boolean>(false);
   const [liveModalOpen, setLiveModalOpen] = useState<boolean>(false);
   
-  // Auth state
+  // Auth & live Gmail OAuth token state
   const [user, setUser] = useState<User | null>(null);
+  const [hasGmailToken, setHasGmailToken] = useState<boolean>(false);
   
   // Stripe state with persistent localStorage storage for seamless live hosting
   const [serverKeyConfigured, setServerKeyConfigured] = useState<boolean>(false);
@@ -95,6 +107,10 @@ export default function App() {
     }
   }, [keyStatus]);
 
+  // Custom USDT Gateway session key kept strictly in React memory across tab switches
+  const [customGatewayApiKey, setCustomGatewayApiKey] = useState<string>('');
+  const [newlyCreatedGatewayKey, setNewlyCreatedGatewayKey] = useState<string | null>(null);
+
   // Email confirmation modal state
   const [emailModalOpen, setEmailModalOpen] = useState<boolean>(false);
   const [pendingEmailData, setPendingEmailData] = useState<PaymentReceiptEmailData | null>(null);
@@ -102,13 +118,19 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
   useEffect(() => {
+    const unsubscribeToken = subscribeTokenStatus((valid) => {
+      setHasGmailToken(valid);
+    });
+
     // 1. Initialize Firebase Auth state listener
     const unsubscribe = initAuth(
-      (currentUser) => {
+      (currentUser, token) => {
         setUser(currentUser);
+        setHasGmailToken(Boolean(token));
       },
       () => {
         setUser(null);
+        setHasGmailToken(false);
       }
     );
 
@@ -225,6 +247,7 @@ export default function App() {
 
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
+      if (typeof unsubscribeToken === 'function') unsubscribeToken();
     };
   }, [lang]);
 
@@ -237,7 +260,18 @@ export default function App() {
     if (!pendingEmailData) return;
     setIsSendingEmail(true);
     try {
-      await sendGmailReceipt(pendingEmailData);
+      await ensureGmailAccessToken();
+      try {
+        await sendGmailReceipt(pendingEmailData);
+      } catch (sendErr: any) {
+        if (sendErr instanceof GmailAuthError && sendErr.code === 'GMAIL_TOKEN_EXPIRED') {
+          clearAccessToken();
+          await ensureGmailAccessToken();
+          await sendGmailReceipt(pendingEmailData);
+        } else {
+          throw sendErr;
+        }
+      }
       setEmailModalOpen(false);
       setToastMessage({
         text:
@@ -252,7 +286,7 @@ export default function App() {
         text: err.message || (lang === 'bn' ? 'ইমেইল পাঠাতে ব্যর্থ হয়েছে' : 'Failed to send receipt'),
         type: 'error',
       });
-      setTimeout(() => setToastMessage(null), 5000);
+      setTimeout(() => setToastMessage(null), 6000);
     } finally {
       setIsSendingEmail(false);
     }
@@ -264,6 +298,12 @@ export default function App() {
       labelBn: 'কী ভেরিফিকেশন',
       labelEn: 'API Key Check',
       icon: <KeyRound className="w-4 h-4" />,
+    },
+    {
+      id: 'usdt-api',
+      labelBn: 'নিজস্ব API ও USDT',
+      labelEn: 'Own API & USDT',
+      icon: <Coins className="w-4 h-4 text-emerald-400" />,
     },
     {
       id: 'transactions',
@@ -306,6 +346,12 @@ export default function App() {
       labelBn: 'Gmail রসিদ ও ইনবক্স',
       labelEn: 'Gmail Hub',
       icon: <Mail className="w-4 h-4 text-red-400" />,
+    },
+    {
+      id: 'traffic',
+      labelBn: 'Akto ট্রাফিক ও API',
+      labelEn: 'Akto Traffic',
+      icon: <Radar className="w-4 h-4 text-cyan-400" />,
     },
     {
       id: 'health',
@@ -478,17 +524,34 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'usdt-api' && (
+          <CustomApiUsdtTab
+            activeApiKey={customGatewayApiKey}
+            setActiveApiKey={setCustomGatewayApiKey}
+            newlyCreatedKey={newlyCreatedGatewayKey}
+            setNewlyCreatedKey={setNewlyCreatedGatewayKey}
+            onDispatchReceiptModal={handleOpenReceiptModal}
+            isGmailConnected={Boolean(user && hasGmailToken)}
+            lang={lang}
+          />
+        )}
+
         {activeTab === 'transactions' && (
           <TransactionLogsTab
             manualSecretKey={manualSecretKey}
             onDispatchReceiptModal={handleOpenReceiptModal}
-            isGmailConnected={Boolean(user)}
+            isGmailConnected={Boolean(user && hasGmailToken)}
             lang={lang}
           />
         )}
 
         {activeTab === 'virtual-card' && (
-          <VirtualCardTab lang={lang} />
+          <VirtualCardTab
+            user={user}
+            onDispatchReceiptModal={handleOpenReceiptModal}
+            isGmailConnected={Boolean(user && hasGmailToken)}
+            lang={lang}
+          />
         )}
 
         {activeTab === 'ai-agent' && (
@@ -504,7 +567,7 @@ export default function App() {
             manualSecretKey={manualSecretKey}
             publishableKey={publishableKey}
             onDispatchReceiptModal={handleOpenReceiptModal}
-            isGmailConnected={Boolean(user)}
+            isGmailConnected={Boolean(user && hasGmailToken)}
             lang={lang}
           />
         )}
@@ -513,7 +576,7 @@ export default function App() {
           <SubscriptionTab
             manualSecretKey={manualSecretKey}
             onDispatchReceiptModal={handleOpenReceiptModal}
-            isGmailConnected={Boolean(user)}
+            isGmailConnected={Boolean(user && hasGmailToken)}
             lang={lang}
           />
         )}
@@ -528,6 +591,10 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'traffic' && (
+          <AktoTrafficTab activeApiKey={customGatewayApiKey} lang={lang} />
+        )}
+
         {activeTab === 'health' && <SystemHealthTab lang={lang} />}
 
         {activeTab === 'deployment' && <DeploymentGuideTab lang={lang} />}
@@ -540,6 +607,7 @@ export default function App() {
         onConfirm={handleConfirmSendEmail}
         onCancel={() => setEmailModalOpen(false)}
         isSending={isSendingEmail}
+        hasGmailToken={hasGmailToken}
         lang={lang}
       />
 

@@ -31,6 +31,8 @@ import {
   Info,
   Timer,
   TrendingUp,
+  Globe,
+  Code2,
 } from 'lucide-react';
 import { StripeKeyStatus, RateLimitStatus, RateLimitHistoryPoint } from '../types';
 import keyVaultBanner from '../assets/images/key_vault_banner_1790807145182.jpg';
@@ -103,53 +105,97 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
     },
   ]);
 
-  // Real-time Rate Usage Monitor state
+  // Real-time Stripe API Usage Monitor state
   const [rateStatus, setRateStatus] = useState<RateLimitStatus | null>(null);
   const [rateLoading, setRateLoading] = useState<boolean>(false);
-  const [isRatePolling, setIsRatePolling] = useState<boolean>(true);
+  const [probingStripe, setProbingStripe] = useState<boolean>(false);
+  const [pollIntervalSec, setPollIntervalSec] = useState<0 | 2 | 5 | 10>(5);
+  const [showRawHeaders, setShowRawHeaders] = useState<boolean>(false);
+  const [copiedHeaders, setCopiedHeaders] = useState<boolean>(false);
   const [rateBurstSimulating, setRateBurstSimulating] = useState<boolean>(false);
   const [burstToast, setBurstToast] = useState<{ text: string; type: 'success' | 'warning' | 'info' } | null>(null);
 
-  // Poll / fetch real-time Stripe API rate limit usage
-  const fetchRateStatus = useCallback(async (isManualRefresh = false) => {
+  // Poll / fetch real-time Stripe API usage & rate limit headers
+  const fetchRateStatus = useCallback(async (isManualRefresh = false, forceProbe = false) => {
     if (isManualRefresh) setRateLoading(true);
     try {
       const headers: Record<string, string> = {};
-      if (useManualKey && manualSecretKey.trim()) {
+      if (manualSecretKey.trim()) {
         headers['x-stripe-secret-key'] = manualSecretKey.trim();
       }
-      const res = await fetch('/api/rate-limit-status', { headers });
+      const query = forceProbe ? '?probe=true&force=true' : '?probe=true';
+      const res = await fetch(`/api/rate-limit-status${query}`, { headers });
       if (res.ok) {
         const data: RateLimitStatus = await res.json();
         setRateStatus(data);
       }
     } catch (err) {
-      console.error('Failed to poll rate limit status:', err);
+      console.error('Failed to poll Stripe usage monitor:', err);
     } finally {
       if (isManualRefresh) setRateLoading(false);
     }
-  }, [useManualKey, manualSecretKey]);
+  }, [manualSecretKey]);
 
-  // Initial fetch and 2-second live ticker
+  // Explicit on-demand Stripe API header probe
+  const handleProbeStripeApi = async () => {
+    setProbingStripe(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (manualSecretKey.trim()) {
+        headers['x-stripe-secret-key'] = manualSecretKey.trim();
+      }
+      const res = await fetch('/api/stripe-usage/probe', {
+        method: 'POST',
+        headers,
+      });
+      if (res.ok) {
+        const data: RateLimitStatus = await res.json();
+        setRateStatus(data);
+        const probe = data.stripeProbe;
+        setBurstToast({
+          text: probe?.active
+            ? (lang === 'bn'
+                ? `Stripe API পোল সম্পন্ন: HTTP ${probe.httpStatus} (${probe.latencyMs}ms) · অবশিষ্ট ${data.requestsRemainingPerSecond}/${data.limitPerSecond} req/s`
+                : `Stripe API polled: HTTP ${probe.httpStatus} (${probe.latencyMs}ms) · ${data.requestsRemainingPerSecond}/${data.limitPerSecond} req/s remaining`)
+            : (lang === 'bn'
+                ? `সিমুলেশন হেডার আপডেট হয়েছে · অবশিষ্ট ${data.requestsRemainingPerSecond}/${data.limitPerSecond} req/s`
+                : `Sandbox headers refreshed · ${data.requestsRemainingPerSecond}/${data.limitPerSecond} req/s remaining`),
+          type: probe?.error ? 'warning' : 'success',
+        });
+        setTimeout(() => setBurstToast(null), 4000);
+      }
+    } catch (err: any) {
+      setBurstToast({ text: err.message || 'Stripe API probe failed', type: 'warning' });
+      setTimeout(() => setBurstToast(null), 4000);
+    } finally {
+      setProbingStripe(false);
+    }
+  };
+
+  // Initial fetch and configurable live polling interval
   useEffect(() => {
-    fetchRateStatus();
+    fetchRateStatus(false, false);
   }, [fetchRateStatus]);
 
   useEffect(() => {
-    if (!isRatePolling) return;
+    if (pollIntervalSec === 0) return;
     const interval = setInterval(() => {
-      fetchRateStatus();
-    }, 2000);
+      fetchRateStatus(false, false);
+    }, pollIntervalSec * 1000);
     return () => clearInterval(interval);
-  }, [isRatePolling, fetchRateStatus]);
+  }, [pollIntervalSec, fetchRateStatus]);
 
   // Dispatch simulated test bursts (Light: 5 req, Moderate: 12 req, Heavy: 22 req)
   const handleTriggerBurst = async (burstCount: number) => {
     setRateBurstSimulating(true);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (manualSecretKey.trim()) {
+        headers['x-stripe-secret-key'] = manualSecretKey.trim();
+      }
       const res = await fetch('/api/rate-limit/test-burst', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ burstCount }),
       });
       if (res.ok) {
@@ -158,8 +204,8 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
         const isAlert = data.status.status === 'critical' || data.status.status === 'throttled';
         setBurstToast({
           text: lang === 'bn'
-            ? `⚡ ${burstCount}টি টেস্ট রিকোয়েস্ট প্রেরিত! বর্তমান বেগ: ${data.status.currentPerSecond}/${data.status.limitPerSecond} req/s`
-            : `⚡ Dispatched ${burstCount} test requests! Current velocity: ${data.status.currentPerSecond}/${data.status.limitPerSecond} req/s`,
+            ? `⚡ ${burstCount}টি টেস্ট রিকোয়েস্ট প্রেরিত! ব্যবহৃত: ${data.status.currentPerSecond}, অবশিষ্ট: ${data.status.requestsRemainingPerSecond} req/s`
+            : `⚡ Dispatched ${burstCount} requests! Used: ${data.status.currentPerSecond}, Remaining: ${data.status.requestsRemainingPerSecond} req/s`,
           type: isAlert ? 'warning' : 'success',
         });
         setTimeout(() => setBurstToast(null), 4000);
@@ -198,7 +244,11 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
   // Reset Monitor History
   const handleResetRateMonitor = async () => {
     try {
-      const res = await fetch('/api/rate-limit/reset', { method: 'POST' });
+      const headers: Record<string, string> = {};
+      if (manualSecretKey.trim()) {
+        headers['x-stripe-secret-key'] = manualSecretKey.trim();
+      }
+      const res = await fetch('/api/rate-limit/reset', { method: 'POST', headers });
       if (res.ok) {
         const data = await res.json();
         setRateStatus(data.status);
@@ -211,6 +261,15 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
     } catch (err) {
       console.error(err);
     }
+  };
+
+  const handleCopyHeaders = () => {
+    const payload = JSON.stringify(rateStatus?.stripeProbe?.headers || {}, null, 2);
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(payload);
+    }
+    setCopiedHeaders(true);
+    setTimeout(() => setCopiedHeaders(false), 2000);
   };
 
   const handleVerify = async () => {
@@ -388,45 +447,77 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
       </div>
 
       {/* ========================================================================= */}
-      {/* REAL-TIME STRIPE API RATE USAGE & RATE LIMIT MONITOR */}
+      {/* STRIPE API USAGE MONITOR (LIVE RATE LIMIT HEADERS & QUOTA TELEMETRY) */}
       {/* ========================================================================= */}
-      <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 lg:p-7 shadow-2xl relative overflow-hidden backdrop-blur-md space-y-6">
-        <div className="absolute top-0 right-0 w-96 h-96 bg-gradient-to-bl from-emerald-500/10 via-cyan-500/5 to-transparent rounded-full blur-3xl pointer-events-none" />
-
-        {/* Header with Title, Mode Badge, Polling Controls, Auto-Pacing Guard */}
-        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-800/80 pb-5">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="px-3 py-1 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                <Activity className="w-3.5 h-3.5 text-emerald-400" />
-                {lang === 'bn' ? 'রিয়েল-টাইম রেট টেলিমেট্রি' : 'Live Rate Usage Telemetry'}
+      <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6">
+        {/* Header Row */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-800 pb-5">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+              <span className="inline-flex items-center gap-1.5 text-emerald-400 font-semibold">
+                <Activity className="w-3.5 h-3.5" />
+                {lang === 'bn' ? 'Stripe API ইউজেজ মনিটর' : 'Stripe API Usage Monitor'}
               </span>
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-950 text-slate-300 border border-slate-800">
-                {rateStatus?.mode === 'live' ? '⚡ Production Tier (100 req/s)' : '🧪 Stripe Test Mode (25 req/s)'}
+              <span className="text-slate-600">•</span>
+              <span className="text-slate-300">
+                {rateStatus?.mode === 'live'
+                  ? (lang === 'bn' ? 'প্রোডাকশন টিয়ার (100 req/s)' : 'Production Tier (100 req/s)')
+                  : (lang === 'bn' ? 'টেস্ট মোড টিয়ার (25 req/s)' : 'Test Mode Tier (25 req/s)')}
+              </span>
+              <span className="text-slate-600">•</span>
+              <span className={rateStatus?.stripeProbe?.active ? 'text-cyan-400' : 'text-amber-400'}>
+                {rateStatus?.stripeProbe?.active
+                  ? (lang === 'bn' ? 'লাইভ Stripe হেডার পোল' : 'Live Stripe API Probe')
+                  : (lang === 'bn' ? 'স্যান্ডবক্স সিমুলেশন হেডার' : 'Sandbox Telemetry')}
               </span>
             </div>
 
-            <h3 className="text-lg lg:text-xl font-black text-white tracking-tight flex items-center gap-2.5">
-              <Gauge className="w-5 h-5 text-emerald-400" />
+            <h3 className="text-lg lg:text-xl font-bold text-white tracking-tight flex items-center gap-2.5">
+              <Gauge className="w-5 h-5 text-emerald-400 shrink-0" />
               {lang === 'bn'
-                ? 'Stripe API রিয়েল-টাইম রেট লিমিট মনিটর'
-                : 'Stripe API Real-Time Rate Usage & Limits Monitor'}
+                ? 'Stripe রিয়েল-টাইম রেট লিমিট ও হেডার মনিটর'
+                : 'Real-Time Stripe Rate Limit & Header Monitor'}
             </h3>
             <p className="text-xs sm:text-sm text-slate-400 max-w-2xl leading-relaxed">
               {lang === 'bn'
-                ? 'টেস্টিং ব্যাহত হওয়া রোধে প্রতি সেকেন্ড ও মিনিটের ব্যবহৃত রিকোয়েস্ট বনাম Stripe লিমিট সরাসরি পর্যবেক্ষণ করুন।'
-                : 'Monitor real-time request velocity vs. Stripe threshold limits to prevent HTTP 429 rate-limiting interruptions during development & testing.'}
+                ? 'প্রোডাকশন লিমিট অতিক্রম এড়াতে Stripe API পোল করে ব্যবহৃত বনাম অবশিষ্ট রিকোয়েস্ট এবং রেসপন্স হেডার পর্যবেক্ষণ করুন।'
+                : 'Polls the Stripe API to inspect real-time response headers and compare requests used vs. remaining before hitting production limits.'}
             </p>
           </div>
 
-          {/* Top Controls: Auto-Pacing Safety Guard & Polling switch */}
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {/* Safety Guard Button */}
+          {/* Controls */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleProbeStripeApi}
+              disabled={probingStripe}
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Globe className={`w-3.5 h-3.5 ${probingStripe ? 'animate-spin' : ''}`} />
+              <span>{lang === 'bn' ? 'Stripe পোল করুন' : 'Poll Stripe API'}</span>
+            </button>
+
+            <div className="flex items-center bg-slate-950 border border-slate-800 rounded-xl p-0.5 text-[11px] font-mono">
+              {([2, 5, 10, 0] as const).map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => setPollIntervalSec(sec)}
+                  className={`px-2.5 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap ${
+                    pollIntervalSec === sec
+                      ? 'bg-slate-800 text-cyan-300 font-bold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {sec === 0 ? 'Paused' : `${sec}s`}
+                </button>
+              ))}
+            </div>
+
             <button
               type="button"
               onClick={handleToggleSafetyGuard}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-2 transition cursor-pointer ${
+              className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 ${
                 rateStatus?.safetyGuardActive
                   ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
                   : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
@@ -434,239 +525,341 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
               title={
                 lang === 'bn'
                   ? 'অটো-প্যাসিং গার্ড: অতিরিক্ত রিকোয়েস্ট পেসিং করে ৪২৯ ত্রুটি প্রতিরোধ করে'
-                  : 'Auto-Pacing Guard: Throttles and smooths out rapid bursts to prevent 429 test interruptions'
+                  : 'Auto-Pacing Guard throttles bursts to avoid HTTP 429 rate-limit errors'
               }
             >
-              <ShieldCheck className={`w-4 h-4 ${rateStatus?.safetyGuardActive ? 'text-emerald-400' : 'text-slate-500'}`} />
-              <span>{lang === 'bn' ? 'Auto-Pacing Guard:' : 'Auto-Pacing Guard:'}</span>
-              <span
-                className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                  rateStatus?.safetyGuardActive
-                    ? 'bg-emerald-500 text-slate-950 font-black'
-                    : 'bg-slate-800 text-slate-400'
-                }`}
-              >
-                {rateStatus?.safetyGuardActive ? 'ACTIVE' : 'OFF'}
-              </span>
+              <ShieldCheck className={`w-3.5 h-3.5 ${rateStatus?.safetyGuardActive ? 'text-emerald-400' : 'text-slate-500'}`} />
+              <span>{lang === 'bn' ? 'গার্ড:' : 'Guard:'}</span>
+              <span className="font-mono font-bold">{rateStatus?.safetyGuardActive ? 'ON' : 'OFF'}</span>
             </button>
 
-            {/* Polling Toggle */}
             <button
               type="button"
-              onClick={() => setIsRatePolling(!isRatePolling)}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-2 transition cursor-pointer ${
-                isRatePolling
-                  ? 'bg-slate-950 border-slate-700 text-slate-200 hover:border-slate-600'
-                  : 'bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300'
-              }`}
-              title={isRatePolling ? 'Pause real-time 2s ticker' : 'Resume real-time 2s ticker'}
-            >
-              {isRatePolling ? <Pause className="w-3.5 h-3.5 text-cyan-400" /> : <Play className="w-3.5 h-3.5 text-slate-400" />}
-              <span className="font-mono text-[11px]">{isRatePolling ? '2s Live' : 'Paused'}</span>
-            </button>
-
-            {/* Manual Refresh */}
-            <button
-              type="button"
-              onClick={() => fetchRateStatus(true)}
+              onClick={() => fetchRateStatus(true, true)}
               disabled={rateLoading}
-              className="p-2 bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white rounded-xl text-xs transition cursor-pointer disabled:opacity-50"
-              title="Refresh rate telemetry now"
+              className="p-2 bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white rounded-xl transition cursor-pointer disabled:opacity-50"
+              title={lang === 'bn' ? 'রিফ্রেশ করুন' : 'Refresh monitor'}
             >
               <RefreshCw className={`w-3.5 h-3.5 text-indigo-400 ${rateLoading ? 'animate-spin' : ''}`} />
             </button>
           </div>
         </div>
 
-        {/* Primary 3 Telemetry Gauge Cards */}
+        {/* Requests Used vs. Remaining Quota Strip (3 Primary KPIs) */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {/* CARD 1: Per-Second Rate Usage & Headroom */}
-          <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4.5 space-y-3 relative overflow-hidden">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span className="flex items-center gap-1.5 font-semibold text-slate-300">
+          {/* KPI 1: Per-Second Requests Used vs Remaining */}
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="flex items-center gap-1.5 font-semibold text-slate-200">
                 <Zap className="w-4 h-4 text-amber-400" />
-                {lang === 'bn' ? 'বর্তমান গতিবেগ (প্রতি সেকেন্ড)' : 'Rate Usage (Per Second)'}
+                {lang === 'bn' ? 'প্রতি সেকেন্ডে ব্যবহৃত বনাম অবশিষ্ট' : 'Per-Second: Used vs. Remaining'}
               </span>
               <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                className={`font-mono text-xs font-bold tabular-nums ${
                   (rateStatus?.rateUsagePercentSec || 0) >= 80
-                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                    ? 'text-rose-400'
                     : (rateStatus?.rateUsagePercentSec || 0) >= 40
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                    : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                    ? 'text-amber-400'
+                    : 'text-emerald-400'
                 }`}
               >
-                {rateStatus?.rateUsagePercentSec || 0}% Used
+                {rateStatus?.rateUsagePercentSec ?? 0}% used
               </span>
             </div>
 
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-black text-white font-mono tracking-tight">
-                {rateStatus?.currentPerSecond ?? 0}
-              </span>
-              <span className="text-slate-400 font-mono text-sm">
-                / {rateStatus?.limitPerSecond || 25} req/sec limit
-              </span>
+            <div className="grid grid-cols-2 gap-3 pt-0.5">
+              <div>
+                <div className="text-[11px] text-slate-400 uppercase tracking-wide">
+                  {lang === 'bn' ? 'ব্যবহৃত (Used)' : 'Requests Used'}
+                </div>
+                <div className="text-2xl font-black text-white font-mono tabular-nums mt-0.5">
+                  {rateStatus?.currentPerSecond ?? 0}
+                  <span className="text-xs font-normal text-slate-500 ml-1">/ {rateStatus?.limitPerSecond ?? 25}</span>
+                </div>
+              </div>
+              <div className="border-l border-slate-800 pl-3">
+                <div className="text-[11px] text-slate-400 uppercase tracking-wide">
+                  {lang === 'bn' ? 'অবশিষ্ট (Remaining)' : 'Remaining'}
+                </div>
+                <div className="text-2xl font-black text-emerald-400 font-mono tabular-nums mt-0.5">
+                  {rateStatus?.requestsRemainingPerSecond ?? (rateStatus?.limitPerSecond ?? 25)}
+                  <span className="text-xs font-normal text-slate-500 ml-1">req/s</span>
+                </div>
+              </div>
             </div>
 
-            {/* Progress bar meter */}
             <div className="space-y-1.5">
-              <div className="w-full bg-slate-900 rounded-full h-2.5 overflow-hidden border border-slate-800">
+              <div className="w-full bg-slate-900 rounded-full h-2 overflow-hidden border border-slate-800 flex">
                 <div
-                  className={`h-full rounded-full transition-all duration-300 ${
+                  className={`h-full transition-all duration-300 ${
                     (rateStatus?.rateUsagePercentSec || 0) >= 80
-                      ? 'bg-gradient-to-r from-amber-500 to-rose-500'
+                      ? 'bg-rose-500'
                       : (rateStatus?.rateUsagePercentSec || 0) >= 40
-                      ? 'bg-gradient-to-r from-teal-500 to-amber-400'
-                      : 'bg-gradient-to-r from-cyan-500 to-emerald-400'
+                      ? 'bg-amber-400'
+                      : 'bg-cyan-400'
                   }`}
-                  style={{
-                    width: `${Math.min(100, Math.max(4, rateStatus?.rateUsagePercentSec || 0))}%`,
-                  }}
+                  style={{ width: `${Math.min(100, Math.max(2, rateStatus?.rateUsagePercentSec || 0))}%` }}
                 />
               </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+              <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums">
                 <span>
-                  Headroom: <strong className="text-slate-200">{Math.max(0, (rateStatus?.limitPerSecond || 25) - (rateStatus?.currentPerSecond || 0))} req/s</strong>
+                  {lang === 'bn' ? 'হেডরুম:' : 'Headroom:'}{' '}
+                  <strong className="text-slate-200">{100 - (rateStatus?.rateUsagePercentSec || 0)}%</strong>
                 </span>
-                <span className="text-slate-500">Resets in &lt;1s</span>
+                <span className="text-slate-500">Reset: {rateStatus?.estimatedResetMs ?? 0}ms</span>
               </div>
             </div>
           </div>
 
-          {/* CARD 2: Rolling 1-Minute Window & Total Throughput */}
-          <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4.5 space-y-3 relative overflow-hidden">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span className="flex items-center gap-1.5 font-semibold text-slate-300">
+          {/* KPI 2: Rolling 1-Minute Quota (Used vs Remaining) */}
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="flex items-center gap-1.5 font-semibold text-slate-200">
                 <Clock className="w-4 h-4 text-cyan-400" />
-                {lang === 'bn' ? 'রোলিং উইন্ডো (প্রতি মিনিট)' : 'Rolling Window (Per Minute)'}
+                {lang === 'bn' ? '১-মিনিট কোটা: ব্যবহৃত বনাম অবশিষ্ট' : '1-Minute Window: Used vs. Remaining'}
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                1-Min Window
-              </span>
-            </div>
-
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-black text-white font-mono tracking-tight">
-                {rateStatus?.currentPerMinute ?? 0}
-              </span>
-              <span className="text-slate-400 font-mono text-sm">
-                / {rateStatus?.limitPerMinute || 1500} req/min
+              <span className="font-mono text-xs font-bold text-cyan-400 tabular-nums">
+                {rateStatus?.rateUsagePercentMin ?? 0}% used
               </span>
             </div>
 
-            {/* Progress bar meter */}
+            <div className="grid grid-cols-2 gap-3 pt-0.5">
+              <div>
+                <div className="text-[11px] text-slate-400 uppercase tracking-wide">
+                  {lang === 'bn' ? 'ব্যবহৃত (১মি.)' : 'Used (1m)'}
+                </div>
+                <div className="text-2xl font-black text-white font-mono tabular-nums mt-0.5">
+                  {rateStatus?.currentPerMinute ?? 0}
+                  <span className="text-xs font-normal text-slate-500 ml-1">/ {rateStatus?.limitPerMinute ?? 1500}</span>
+                </div>
+              </div>
+              <div className="border-l border-slate-800 pl-3">
+                <div className="text-[11px] text-slate-400 uppercase tracking-wide">
+                  {lang === 'bn' ? 'অবশিষ্ট (১মি.)' : 'Remaining (1m)'}
+                </div>
+                <div className="text-2xl font-black text-cyan-400 font-mono tabular-nums mt-0.5">
+                  {rateStatus?.requestsRemainingPerMinute ?? (rateStatus?.limitPerMinute ?? 1500)}
+                  <span className="text-xs font-normal text-slate-500 ml-1">req/m</span>
+                </div>
+              </div>
+            </div>
+
             <div className="space-y-1.5">
-              <div className="w-full bg-slate-900 rounded-full h-2.5 overflow-hidden border border-slate-800">
+              <div className="w-full bg-slate-900 rounded-full h-2 overflow-hidden border border-slate-800">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-400 transition-all duration-300"
-                  style={{
-                    width: `${Math.min(100, Math.max(4, rateStatus?.rateUsagePercentMin || 0))}%`,
-                  }}
+                  className="h-full bg-cyan-500 transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.max(2, rateStatus?.rateUsagePercentMin || 0))}%` }}
                 />
               </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+              <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums">
                 <span>
-                  Hourly Total: <strong className="text-slate-200">{rateStatus?.hourlyUsage || 0} reqs</strong>
+                  {lang === 'bn' ? 'ঘণ্টায় মোট:' : '1h Window:'}{' '}
+                  <strong className="text-slate-200">{rateStatus?.hourlyUsage ?? 0} reqs</strong>
                 </span>
                 <span className="text-slate-500">
-                  Session: <strong className="text-slate-200">{rateStatus?.totalRequestsTracked || 0}</strong>
+                  Total: <strong className="text-slate-200">{rateStatus?.totalRequestsTracked ?? 0}</strong>
                 </span>
               </div>
             </div>
           </div>
 
-          {/* CARD 3: Health & Test Interruption Status */}
+          {/* KPI 3: Threshold & HTTP 429 Protection */}
           <div
-            className={`rounded-2xl p-4.5 space-y-3 border transition ${
+            className={`rounded-xl p-4 space-y-3 border ${
               rateStatus?.status === 'throttled'
                 ? 'bg-rose-950/30 border-rose-500/40'
                 : rateStatus?.status === 'critical'
                 ? 'bg-amber-950/30 border-amber-500/40'
-                : 'bg-slate-950/80 border-slate-800'
+                : 'bg-slate-950 border-slate-800'
             }`}
           >
             <div className="flex items-center justify-between text-xs">
-              <span className="flex items-center gap-1.5 font-semibold text-slate-300">
+              <span className="flex items-center gap-1.5 font-semibold text-slate-200">
                 <ShieldAlert className="w-4 h-4 text-emerald-400" />
-                {lang === 'bn' ? 'টেস্টিং নিরবচ্ছিন্নতা স্ট্যাটাস' : 'Test Interruption Status'}
+                {lang === 'bn' ? 'থ্রেশহোল্ড ও ৪২৯ সুরক্ষা' : 'Production Threshold Health'}
               </span>
               <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                className={`font-mono text-[11px] font-bold uppercase ${
                   rateStatus?.status === 'throttled'
-                    ? 'bg-rose-500 text-white'
+                    ? 'text-rose-400'
                     : rateStatus?.status === 'critical'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                    : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    ? 'text-amber-400'
+                    : 'text-emerald-400'
                 }`}
               >
                 {rateStatus?.status || 'HEALTHY'}
               </span>
             </div>
 
-            <div className="flex items-center gap-2 pt-0.5">
+            <div className="flex items-start gap-2.5 pt-0.5">
               {rateStatus?.status === 'throttled' ? (
-                <XCircle className="w-6 h-6 text-rose-400 shrink-0" />
+                <XCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
               ) : rateStatus?.status === 'critical' ? (
-                <AlertTriangle className="w-6 h-6 text-amber-400 shrink-0" />
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
               ) : (
-                <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0" />
+                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
               )}
               <div>
                 <p className="text-xs font-bold text-white leading-tight">
                   {rateStatus?.status === 'throttled'
-                    ? (lang === 'bn' ? 'রেট লিমিট সীমার ঝুঁকি (HTTP 429)' : 'Rate Limit Throttle Warning (429)')
+                    ? (lang === 'bn' ? 'রেট লিমিট অতিক্রম করেছে (HTTP 429)' : 'Rate Limit Reached (HTTP 429)')
                     : rateStatus?.status === 'critical'
-                    ? (lang === 'bn' ? 'উচ্চ বেগ: থ্রেশহোল্ডের কাছাকাছি' : 'High Velocity Approaching Limit')
-                    : (lang === 'bn' ? 'নিরাপদ টেস্টিং ভলিউম (০% ইন্টারাপশন)' : 'Zero Risk: Optimal Test Flow')}
+                    ? (lang === 'bn' ? 'সতর্কতা: সীমার ৮০%+ ব্যবহৃত' : 'Warning: >=80% Quota Consumed')
+                    : (lang === 'bn' ? 'নিরাপদ প্রোডাকশন ক্যাপাসিটি' : 'Safe Production Headroom')}
                 </p>
-                <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                  {rateStatus?.statusMessage || 'All Stripe API tests operating within standard safety limits.'}
+                <p className="text-[11px] text-slate-400 mt-1 leading-snug">
+                  {rateStatus?.statusMessage || 'All Stripe API calls operating safely below threshold.'}
                 </p>
               </div>
             </div>
 
-            <div className="pt-1 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
-              <span>Stripe HTTP 429 Guard:</span>
-              <span className="font-semibold text-emerald-400 flex items-center gap-1">
-                <Check className="w-3 h-3" /> Active &amp; Protected
+            <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+              <span>{lang === 'bn' ? 'অ্যাক্টিভ টিয়ার লিমিট:' : 'Active Tier Cap:'}</span>
+              <span className="font-mono font-semibold text-slate-200 tabular-nums">
+                {rateStatus?.limitPerSecond ?? 25} req/s · {rateStatus?.limitPerMinute ?? 1500} req/m
               </span>
             </div>
           </div>
         </div>
 
+        {/* Real-Time Stripe Response Headers Inspector */}
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div className="space-y-0.5">
+              <h4 className="text-xs font-bold text-slate-200 flex items-center gap-2">
+                <Code2 className="w-4 h-4 text-indigo-400" />
+                {lang === 'bn'
+                  ? 'লাইভ Stripe API রেসপন্স হেডার ইন্সপেক্টর'
+                  : 'Live Stripe API Rate-Limit & Response Headers'}
+              </h4>
+              <p className="text-[11px] font-mono text-slate-400">
+                {rateStatus?.stripeProbe?.endpoint || 'GET https://api.stripe.com/v1/balance'}
+                {rateStatus?.stripeProbe?.polledAt && (
+                  <span className="text-slate-500 ml-2">
+                    • {new Date(rateStatus.stripeProbe.polledAt).toLocaleTimeString()}
+                  </span>
+                )}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+              <span
+                className={`px-2 py-0.5 rounded font-semibold ${
+                  rateStatus?.stripeProbe?.httpStatus === 200
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : rateStatus?.stripeProbe?.httpStatus === 429
+                    ? 'bg-rose-500/20 text-rose-300'
+                    : 'bg-amber-500/15 text-amber-300'
+                }`}
+              >
+                HTTP {rateStatus?.stripeProbe?.httpStatus || 200}
+              </span>
+              <span className="text-slate-400 tabular-nums">
+                {rateStatus?.stripeProbe?.latencyMs ?? 0}ms
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyHeaders}
+                className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+              >
+                {copiedHeaders ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedHeaders ? 'Copied' : 'Copy JSON'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRawHeaders(!showRawHeaders)}
+                className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
+              >
+                {showRawHeaders ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                <span>{showRawHeaders ? 'Hide Raw' : 'Raw Headers'}</span>
+              </button>
+            </div>
+          </div>
+
+          {rateStatus?.stripeProbe?.error && (
+            <div className="text-xs text-amber-300 bg-amber-950/30 border border-amber-500/30 rounded-lg px-3 py-2">
+              {rateStatus.stripeProbe.error}
+            </div>
+          )}
+
+          {/* Key Parsed Headers Grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs font-mono">
+            <div className="flex items-center justify-between bg-slate-900/70 border border-slate-800/80 rounded-lg px-3 py-2">
+              <span className="text-slate-400">Request-Id</span>
+              <span className="text-indigo-300 truncate max-w-[160px]" title={rateStatus?.stripeProbe?.requestId || '—'}>
+                {rateStatus?.stripeProbe?.requestId || '—'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between bg-slate-900/70 border border-slate-800/80 rounded-lg px-3 py-2">
+              <span className="text-slate-400">Stripe-Version</span>
+              <span className="text-slate-200">{rateStatus?.stripeProbe?.stripeVersion || '2025-02-24.acacia'}</span>
+            </div>
+            <div className="flex items-center justify-between bg-slate-900/70 border border-slate-800/80 rounded-lg px-3 py-2">
+              <span className="text-slate-400">RateLimit-Limit</span>
+              <span className="text-slate-100 font-bold tabular-nums">
+                {rateStatus?.stripeProbe?.rateLimitHeaderLimit ?? rateStatus?.limitPerSecond ?? 25} req/s
+              </span>
+            </div>
+            <div className="flex items-center justify-between bg-slate-900/70 border border-slate-800/80 rounded-lg px-3 py-2">
+              <span className="text-slate-400">RateLimit-Remaining</span>
+              <span className="text-emerald-400 font-bold tabular-nums">
+                {rateStatus?.stripeProbe?.rateLimitHeaderRemaining ?? rateStatus?.requestsRemainingPerSecond ?? 25} req/s
+              </span>
+            </div>
+            <div className="flex items-center justify-between bg-slate-900/70 border border-slate-800/80 rounded-lg px-3 py-2">
+              <span className="text-slate-400">Stripe-Should-Retry</span>
+              <span className={rateStatus?.stripeProbe?.shouldRetry === 'true' ? 'text-rose-400 font-bold' : 'text-slate-300'}>
+                {rateStatus?.stripeProbe?.shouldRetry ?? 'false'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between bg-slate-900/70 border border-slate-800/80 rounded-lg px-3 py-2">
+              <span className="text-slate-400">Retry-After / Reset</span>
+              <span className="text-slate-300 tabular-nums">
+                {rateStatus?.stripeProbe?.retryAfter
+                  ? `${rateStatus.stripeProbe.retryAfter}s`
+                  : rateStatus?.stripeProbe?.rateLimitHeaderReset || `${rateStatus?.estimatedResetMs ?? 0}ms`}
+              </span>
+            </div>
+          </div>
+
+          {showRawHeaders && (
+            <pre className="bg-slate-900 border border-slate-800 rounded-lg p-3 text-[11px] font-mono text-emerald-300 overflow-x-auto max-h-48">
+              {JSON.stringify(rateStatus?.stripeProbe?.headers || {}, null, 2)}
+            </pre>
+          )}
+        </div>
+
         {/* Live 30-Second Activity Velocity Histogram */}
-        <div className="bg-slate-950/90 rounded-2xl border border-slate-800/80 p-4 sm:p-5 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
+        <div className="bg-slate-950 rounded-xl border border-slate-800 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
             <div className="flex items-center gap-2">
               <BarChart2 className="w-4 h-4 text-indigo-400" />
               <h4 className="text-xs font-bold text-slate-200">
                 {lang === 'bn'
-                  ? 'সর্বশেষ ৩০ সেকেন্ডের রিকোয়েস্ট বেগ হিস্টোগ্রাম (প্রতি সেকেন্ডের স্পাইক)'
-                  : 'Last 30 Seconds Request Velocity Histogram (Per-Second Burst Activity)'}
+                  ? 'সর্বশেষ ৩০ সেকেন্ডের রিকোয়েস্ট বেগ হিস্টোগ্রাম'
+                  : 'Last 30 Seconds Request Velocity Histogram'}
               </h4>
             </div>
             <div className="flex items-center gap-3 text-[11px] font-mono text-slate-400">
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-xs bg-emerald-400" />
-                &lt;10 req/s
+                &lt;40%
               </span>
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-xs bg-amber-400" />
-                10-20 req/s
+                40-79%
               </span>
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-xs bg-rose-400" />
-                &gt;20 req/s
+                &gt;=80%
               </span>
             </div>
           </div>
 
           {/* Dynamic 30-Bar Histogram */}
           <div className="h-24 w-full flex items-end gap-1.5 sm:gap-2 px-1 pt-4 pb-1 relative">
-            {/* Horizontal Dashed Limit Line */}
             <div className="absolute top-2 left-0 right-0 border-b border-dashed border-rose-500/40 z-0 flex items-center justify-end pr-2 pointer-events-none">
-              <span className="text-[9px] font-mono text-rose-400/80 bg-slate-950 px-1 font-bold">
+              <span className="text-[9px] font-mono text-rose-400/80 bg-slate-950 px-1 font-bold tabular-nums">
                 Limit: {rateStatus?.limitPerSecond || 25} req/s
               </span>
             </div>
@@ -682,12 +875,9 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
                   key={point.second || idx}
                   className="flex-1 h-full flex flex-col justify-end items-center group relative z-10"
                 >
-                  {/* Tooltip on hover */}
                   <div className="opacity-0 group-hover:opacity-100 transition-opacity absolute -top-10 bg-slate-900 border border-slate-700 text-white font-mono text-[10px] rounded px-2 py-1 shadow-xl pointer-events-none whitespace-nowrap z-30">
                     {point.count} reqs at {point.label}
                   </div>
-
-                  {/* Bar */}
                   <div
                     className={`w-full rounded-t-xs transition-all duration-300 ${
                       isHigh
@@ -705,35 +895,34 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
             })}
           </div>
 
-          {/* Axis Footer */}
           <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 px-1 pt-1 border-t border-slate-900">
             <span>-30s Ago</span>
             <span>-20s</span>
             <span>-10s</span>
-            <span className="text-emerald-400 font-bold">Now (Current Second)</span>
+            <span className="text-emerald-400 font-bold">Now</span>
           </div>
         </div>
 
-        {/* Testing Interruption Prevention Tools & Burst Simulation Buttons */}
-        <div className="bg-slate-950/60 rounded-2xl border border-slate-800/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
+        {/* Burst Simulation & Reset Controls */}
+        <div className="bg-slate-950 rounded-xl border border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-0.5">
             <h4 className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-              {lang === 'bn' ? 'টেস্ট ভেলোসিটি সিমুলেশন ও ভেরিফিকেশন' : 'Test Velocity Simulation & Prevention Controls'}
+              {lang === 'bn' ? 'রেট লিমিট বার্স্ট সিমুলেশন' : 'Burst Simulation & Threshold Testing'}
             </h4>
             <p className="text-[11px] text-slate-400 max-w-xl">
               {lang === 'bn'
-                ? 'টেস্ট সিমুলেশন বাটন চাপ দিয়ে রিয়েল-টাইম গেজ পরীক্ষা করুন এবং নিশ্চিত হোন যে আপনার টেস্ট সুইট ৪২৯ লিমিট ছাড়াই নিরাপদ থাকবে।'
-                : 'Simulate concurrent test bursts to test gauge reactivity and verify Auto-Pacing Guard prevents HTTP 429 interruptions.'}
+                ? 'ব্যবহৃত বনাম অবশিষ্ট কোটা এবং ৪২৯ থ্রেশহোল্ড অ্যালার্ট যাচাই করতে টেস্ট বার্স্ট পাঠান।'
+                : 'Simulate API request bursts to verify used vs. remaining headroom and threshold warning transitions.'}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => handleTriggerBurst(5)}
               disabled={rateBurstSimulating}
-              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/40 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/40 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <Zap className="w-3 h-3 text-emerald-400" />
               <span>{lang === 'bn' ? 'হালকা (৫ req)' : 'Light (5 req)'}</span>
@@ -743,7 +932,7 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
               type="button"
               onClick={() => handleTriggerBurst(12)}
               disabled={rateBurstSimulating}
-              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-amber-500/40 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-amber-500/40 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <Zap className="w-3 h-3 text-amber-400" />
               <span>{lang === 'bn' ? 'মাঝারি (১২ req)' : 'Moderate (12 req)'}</span>
@@ -753,23 +942,23 @@ export const KeyVerifierTab: React.FC<KeyVerifierTabProps> = ({
               type="button"
               onClick={() => handleTriggerBurst(22)}
               disabled={rateBurstSimulating}
-              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-rose-500/40 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-rose-500/40 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <Zap className="w-3 h-3 text-rose-400" />
-              <span>{lang === 'bn' ? 'সীমার কাছাকাছি (২২ req)' : 'Heavy Burst (22 req)'}</span>
+              <span>{lang === 'bn' ? 'ভারী (২২ req)' : 'Heavy (22 req)'}</span>
             </button>
 
             <button
               type="button"
               onClick={handleResetRateMonitor}
-              className="p-1.5 rounded-xl bg-slate-950 hover:bg-slate-900 border border-slate-800 text-slate-500 hover:text-slate-300 transition cursor-pointer"
-              title="Reset monitor history"
+              className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-200 transition cursor-pointer"
+              title={lang === 'bn' ? 'মনিটর রিসেট করুন' : 'Reset monitor history'}
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
-      </div>
+      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left 2 Cols: Form & Configuration */}
