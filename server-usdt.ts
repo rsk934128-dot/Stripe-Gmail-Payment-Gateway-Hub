@@ -9,13 +9,15 @@ export interface UsdtNetworkConfig {
   id: string;
   name: string;
   shortName: string;
-  family: 'tron' | 'evm';
+  family: 'tron' | 'evm' | 'btc' | 'sol';
   tokenSymbol: string;
   contractAddress: string;
   decimals: number;
   chainId?: number;
   isTestnet: boolean;
   nativeSymbol: string;
+  minConfirmations?: number;
+  minDepositAmount?: number;
   rpcUrls: string[];
   explorerTxBase: string;
   explorerAddressBase: string;
@@ -35,6 +37,38 @@ export const USDT_NETWORKS: UsdtNetworkConfig[] = [
     rpcUrls: ['https://api.trongrid.io', 'https://apilist.tronscanapi.com'],
     explorerTxBase: 'https://tronscan.org/#/transaction/',
     explorerAddressBase: 'https://tronscan.org/#/address/',
+  },
+  {
+    id: 'btc-bitcoin',
+    name: 'Bitcoin (BTC Mainnet)',
+    shortName: 'BTC',
+    family: 'btc',
+    tokenSymbol: 'BTC',
+    contractAddress: 'Native BTC (Bitcoin Mainnet)',
+    decimals: 8,
+    isTestnet: false,
+    nativeSymbol: 'BTC',
+    minConfirmations: 2,
+    minDepositAmount: 0.00001,
+    rpcUrls: ['https://mempool.space/api', 'https://blockstream.info/api'],
+    explorerTxBase: 'https://mempool.space/tx/',
+    explorerAddressBase: 'https://mempool.space/address/',
+  },
+  {
+    id: 'sol-bc',
+    name: 'Solana (BC SPL Token)',
+    shortName: 'SOL-BC',
+    family: 'sol',
+    tokenSymbol: 'BC',
+    contractAddress: 'BCNT4t3rv5Hva8RnUtJUJLnxzeFAabcYp8CghC1SmWin',
+    decimals: 6,
+    isTestnet: false,
+    nativeSymbol: 'SOL',
+    minConfirmations: 1,
+    minDepositAmount: 100,
+    rpcUrls: ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'],
+    explorerTxBase: 'https://solscan.io/tx/',
+    explorerAddressBase: 'https://solscan.io/account/',
   },
   {
     id: 'bsc-bep20',
@@ -143,6 +177,7 @@ export interface UsdtInvoiceRecord {
   id: string;
   orderId: string;
   amountUsdt: number;
+  tokenSymbol?: string;
   network: string;
   networkName: string;
   contractAddress: string;
@@ -166,9 +201,10 @@ export interface UsdtInvoiceRecord {
 
 export interface UsdtTxVerificationResult {
   verified: boolean;
-  status: 'confirmed' | 'underpaid' | 'recipient_mismatch' | 'not_usdt_transfer' | 'failed_on_chain' | 'not_found' | 'rpc_error';
+  status: 'confirmed' | 'pending_confirmations' | 'underpaid' | 'recipient_mismatch' | 'not_usdt_transfer' | 'failed_on_chain' | 'not_found' | 'rpc_error';
   network: string;
   networkName: string;
+  tokenSymbol?: string;
   txHash: string;
   fromAddress?: string;
   toAddress?: string;
@@ -176,6 +212,11 @@ export interface UsdtTxVerificationResult {
   contractAddress?: string;
   blockNumber?: number;
   confirmations?: number;
+  minConfirmations?: number;
+  pendingMempool?: boolean;
+  nonce?: number;
+  gasPriceGwei?: number;
+  explorerServiceNote?: string;
   timestampIso?: string;
   explorerUrl: string;
   message: string;
@@ -186,6 +227,7 @@ export interface VerifiedUsdtPaymentCallback {
   txHash: string;
   network: string;
   amountUsdt: number;
+  tokenSymbol?: string;
   customerEmail: string;
   description: string;
   fromAddress?: string;
@@ -202,10 +244,14 @@ const webhookSecretFallback = crypto.randomBytes(32).toString('hex');
 const merchantWalletConfig: {
   tronAddress: string;
   evmAddress: string;
+  btcAddress: string;
+  solAddress: string;
   defaultWebhookUrl: string;
 } = {
   tronAddress: '',
   evmAddress: '',
+  btcAddress: '',
+  solAddress: '',
   defaultWebhookUrl: '',
 };
 
@@ -214,6 +260,8 @@ interface PersistedRegistryShape {
   wallets?: {
     tronAddress?: string;
     evmAddress?: string;
+    btcAddress?: string;
+    solAddress?: string;
     defaultWebhookUrl?: string;
   };
   invoices?: UsdtInvoiceRecord[];
@@ -252,6 +300,8 @@ function loadPersistedRegistry() {
     if (parsed.wallets && typeof parsed.wallets === 'object') {
       merchantWalletConfig.tronAddress = String(parsed.wallets.tronAddress || '');
       merchantWalletConfig.evmAddress = String(parsed.wallets.evmAddress || '');
+      merchantWalletConfig.btcAddress = String(parsed.wallets.btcAddress || '');
+      merchantWalletConfig.solAddress = String(parsed.wallets.solAddress || '');
       merchantWalletConfig.defaultWebhookUrl = String(parsed.wallets.defaultWebhookUrl || '');
     }
 
@@ -292,7 +342,10 @@ loadPersistedRegistry();
 const ERC20_TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const TRON_ADDR_REGEX = /^T[1-9A-HJ-NP-Za-km-z]{33}$/;
 const EVM_ADDR_REGEX = /^0x[0-9a-fA-F]{40}$/;
+const BTC_ADDR_REGEX = /^(?:bc1[ac-hj-np-z02-9]{25,87}|BC1[AC-HJ-NP-Z02-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/;
+const SOL_ADDR_REGEX = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const TX_HASH_REGEX = /^(0x)?[0-9a-fA-F]{64}$/;
+const SOL_TX_REGEX = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -308,7 +361,7 @@ function maskApiKey(raw: string): string {
   return `${raw.slice(0, 11)}••••${raw.slice(-4)}`;
 }
 
-function getNetworkConfig(networkId: string): UsdtNetworkConfig | undefined {
+export function getNetworkConfig(networkId: string): UsdtNetworkConfig | undefined {
   return USDT_NETWORKS.find((n) => n.id === networkId);
 }
 
@@ -316,9 +369,11 @@ function formatTokenUnits(rawBigInt: bigint, decimals: number): number {
   const divisor = 10n ** BigInt(decimals);
   const whole = rawBigInt / divisor;
   const frac = rawBigInt % divisor;
-  const fracStr = frac.toString().padStart(decimals, '0').slice(0, 6);
+  const precision = Math.min(decimals, 8);
+  const fracStr = frac.toString().padStart(decimals, '0').slice(0, precision);
   const num = Number(`${whole.toString()}.${fracStr}`);
-  return Math.round(num * 1000000) / 1000000;
+  const factor = 10 ** precision;
+  return Math.round(num * factor) / factor;
 }
 
 function normalizeWalletInput(raw: string): string {
@@ -326,14 +381,21 @@ function normalizeWalletInput(raw: string): string {
   if (!trimmed) return '';
   if (TRON_ADDR_REGEX.test(trimmed)) return trimmed;
   if (EVM_ADDR_REGEX.test(trimmed)) return trimmed;
+  if (BTC_ADDR_REGEX.test(trimmed)) return trimmed;
+  if (SOL_ADDR_REGEX.test(trimmed)) return trimmed;
 
+  const btcMatch = trimmed.match(/\b(?:bc1[ac-hj-np-z02-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b/);
   const evmMatch = trimmed.match(/\b0x[0-9a-fA-F]{40}\b/);
   const tronMatch = trimmed.match(/\bT[1-9A-HJ-NP-Za-km-z]{33}\b/);
+  const solMatch = trimmed.match(/\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/);
 
+  if (btcMatch && !evmMatch && !tronMatch) return btcMatch[0];
   if (evmMatch && !tronMatch) return evmMatch[0];
   if (tronMatch && !evmMatch) return tronMatch[0];
+  if (solMatch && (trimmed.includes('sol') || solMatch[0].length >= 36)) return solMatch[0];
   if (tronMatch && (trimmed.includes('tron') || trimmed.includes(':'))) return tronMatch[0];
   if (evmMatch && (trimmed.includes('scan') || trimmed.includes('http') || trimmed.includes(':'))) return evmMatch[0];
+  if (solMatch) return solMatch[0];
   return trimmed;
 }
 
@@ -341,11 +403,13 @@ function isValidAddressForNetwork(address: string, network: UsdtNetworkConfig): 
   if (!address || typeof address !== 'string') return false;
   const trimmed = address.trim();
   if (network.family === 'tron') return TRON_ADDR_REGEX.test(trimmed);
+  if (network.family === 'btc') return BTC_ADDR_REGEX.test(trimmed);
+  if (network.family === 'sol') return SOL_ADDR_REGEX.test(trimmed);
   return EVM_ADDR_REGEX.test(trimmed);
 }
 
 // SSRF protection for merchant-supplied webhook callback URLs
-function validateSafePublicWebhookUrl(rawUrl: string): { valid: boolean; reason?: string; parsed?: URL } {
+export function validateSafePublicWebhookUrl(rawUrl: string): { valid: boolean; reason?: string; parsed?: URL } {
   if (!rawUrl || typeof rawUrl !== 'string') {
     return { valid: false, reason: 'Empty URL' };
   }
@@ -377,6 +441,55 @@ function validateSafePublicWebhookUrl(rawUrl: string): { valid: boolean; reason?
   return { valid: true, parsed };
 }
 
+const TRON_BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const TRON_PUBLIC_RPC_URLS = ['https://tron-rpc.publicnode.com/jsonrpc'];
+
+function tronBase58ToEvmHex(addr: string): string {
+  let num = 0n;
+  for (const ch of addr.trim()) {
+    const idx = TRON_BASE58_ALPHABET.indexOf(ch);
+    if (idx < 0) throw new Error(`Invalid TRON Base58 character: ${ch}`);
+    num = num * 58n + BigInt(idx);
+  }
+  const hex = num.toString(16).padStart(50, '0');
+  return `0x${hex.slice(2, 42)}`;
+}
+
+function evmHexToTronBase58(evmHex: string): string {
+  const clean = evmHex.toLowerCase().replace(/^0x/, '').slice(-40).padStart(40, '0');
+  const payload = Buffer.from(`41${clean}`, 'hex');
+  const h1 = crypto.createHash('sha256').update(payload).digest();
+  const h2 = crypto.createHash('sha256').update(h1).digest();
+  const full = Buffer.concat([payload, h2.subarray(0, 4)]);
+  let num = BigInt(`0x${full.toString('hex')}`);
+  let out = '';
+  while (num > 0n) {
+    out = TRON_BASE58_ALPHABET[Number(num % 58n)] + out;
+    num /= 58n;
+  }
+  for (const b of full) {
+    if (b === 0) out = `1${out}`;
+    else break;
+  }
+  return out;
+}
+
+async function safeParseExternalJson(res: globalThis.Response, sourceLabel: string): Promise<any> {
+  const text = await res.text();
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error(`${sourceLabel} returned empty response (HTTP ${res.status})`);
+  }
+  if (trimmed.startsWith('<') || /^<!doctype/i.test(trimmed) || /^<html/i.test(trimmed)) {
+    throw new Error(`${sourceLabel} returned HTML instead of JSON (HTTP ${res.status})`);
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    throw new Error(`${sourceLabel} returned invalid JSON (HTTP ${res.status})`);
+  }
+}
+
 async function evmRpcCall(rpcUrls: string[], method: string, params: any[]): Promise<any> {
   let lastError: any = null;
   for (const rpcUrl of rpcUrls) {
@@ -396,7 +509,7 @@ async function evmRpcCall(rpcUrls: string[], method: string, params: any[]): Pro
         lastError = new Error(`RPC HTTP ${response.status}`);
         continue;
       }
-      const json = await response.json();
+      const json = await safeParseExternalJson(response, rpcUrl);
       if (json.error) {
         lastError = new Error(json.error.message || 'RPC returned error');
         continue;
@@ -416,76 +529,210 @@ async function fetchRealUsdtBalance(network: UsdtNetworkConfig, address: string)
   source: string;
 }> {
   const trimmed = address.trim();
-  if (network.family === 'tron') {
-    // 1. Try TronScan Account V2 API (returns clean TRC-20 token list + TRX)
-    try {
-      const res = await fetch(`https://apilist.tronscanapi.com/api/accountv2?address=${encodeURIComponent(trimmed)}`, {
-        signal: AbortSignal.timeout(7000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const trxSun = BigInt(String(data.balance || 0));
-        const nativeBalance = formatTokenUnits(trxSun, 6);
-        let usdtBalance = 0;
-        const trc20List = Array.isArray(data.trc20token_balances) ? data.trc20token_balances : [];
-        const usdtToken = trc20List.find((t: any) => t.tokenId === network.contractAddress);
-        if (usdtToken && usdtToken.balance) {
-          usdtBalance = formatTokenUnits(BigInt(String(usdtToken.balance)), network.decimals);
-        }
-        return {
-          usdtBalance,
-          nativeBalance,
-          nativeSymbol: network.nativeSymbol,
-          source: 'tronscan_api',
-        };
+  if (network.family === 'sol') {
+    const [balRes, tokRes] = await Promise.all([
+      evmRpcCall(network.rpcUrls, 'getBalance', [trimmed]),
+      evmRpcCall(network.rpcUrls, 'getTokenAccountsByOwner', [
+        trimmed,
+        { mint: network.contractAddress },
+        { encoding: 'jsonParsed' },
+      ]).catch(() => ({ value: [] })),
+    ]);
+
+    let tokenRaw = 0n;
+    const accounts = Array.isArray(tokRes?.value) ? tokRes.value : [];
+    for (const acc of accounts) {
+      const amtStr = acc?.account?.data?.parsed?.info?.tokenAmount?.amount;
+      if (amtStr) {
+        tokenRaw += BigInt(String(amtStr));
       }
-    } catch (_e) {
-      // Fallback to TronGrid
     }
 
-    const tgRes = await fetch(`https://api.trongrid.io/v1/accounts/${encodeURIComponent(trimmed)}`, {
-      signal: AbortSignal.timeout(7000),
-    });
-    if (!tgRes.ok) {
-      throw new Error(`TronGrid API HTTP ${tgRes.status}`);
-    }
-    const tgJson = await tgRes.json();
-    const acct = Array.isArray(tgJson.data) && tgJson.data[0] ? tgJson.data[0] : {};
-    const trxSun = BigInt(String(acct.balance || 0));
-    let usdtRaw = 0n;
-    if (Array.isArray(acct.trc20)) {
-      for (const entry of acct.trc20) {
-        if (entry && entry[network.contractAddress] !== undefined) {
-          usdtRaw = BigInt(String(entry[network.contractAddress]));
-          break;
+    // Fallback in case the user supplied an Associated Token Account (ATA) directly
+    if (accounts.length === 0) {
+      try {
+        const acctInfo = await evmRpcCall(network.rpcUrls, 'getAccountInfo', [
+          trimmed,
+          { encoding: 'jsonParsed' },
+        ]);
+        const parsedInfo = acctInfo?.value?.data?.parsed?.info;
+        if (parsedInfo?.mint === network.contractAddress && parsedInfo?.tokenAmount?.amount) {
+          tokenRaw += BigInt(String(parsedInfo.tokenAmount.amount));
         }
+      } catch {
+        // ignore fallback lookup error
       }
     }
+
+    const lamports = BigInt(String(balRes?.value ?? 0));
     return {
-      usdtBalance: formatTokenUnits(usdtRaw, network.decimals),
-      nativeBalance: formatTokenUnits(trxSun, 6),
+      usdtBalance: formatTokenUnits(tokenRaw, network.decimals),
+      nativeBalance: formatTokenUnits(lamports, 9),
       nativeSymbol: network.nativeSymbol,
-      source: 'trongrid_api',
+      source: 'solana_mainnet_rpc',
     };
   }
 
-  // EVM balanceOf(address) + eth_getBalance
-  const paddedAddr = trimmed.toLowerCase().replace(/^0x/, '').padStart(64, '0');
-  const callData = `0x70a08231${paddedAddr}`;
-  const [tokenHex, nativeHex] = await Promise.all([
-    evmRpcCall(network.rpcUrls, 'eth_call', [{ to: network.contractAddress, data: callData }, 'latest']),
-    evmRpcCall(network.rpcUrls, 'eth_getBalance', [trimmed, 'latest']),
-  ]);
+  if (network.family === 'btc') {
+    for (const apiBase of network.rpcUrls) {
+      try {
+        const res = await fetch(`${apiBase}/address/${encodeURIComponent(trimmed)}`, {
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!res.ok) continue;
+        const data = await safeParseExternalJson(res, apiBase);
+        const confirmedSats =
+          BigInt(String(data?.chain_stats?.funded_txo_sum || 0)) -
+          BigInt(String(data?.chain_stats?.spent_txo_sum || 0));
+        const mempoolSats =
+          BigInt(String(data?.mempool_stats?.funded_txo_sum || 0)) -
+          BigInt(String(data?.mempool_stats?.spent_txo_sum || 0));
+        const confirmedBtc = formatTokenUnits(confirmedSats > 0n ? confirmedSats : 0n, 8);
+        const pendingBtc = formatTokenUnits(mempoolSats > 0n ? mempoolSats : 0n, 8);
+        return {
+          usdtBalance: confirmedBtc,
+          nativeBalance: pendingBtc > 0 ? pendingBtc : confirmedBtc,
+          nativeSymbol: pendingBtc > 0 ? 'BTC (Pending)' : 'BTC',
+          source: apiBase.includes('mempool') ? 'mempool_space_api' : 'blockstream_api',
+        };
+      } catch {
+        // try next BTC explorer
+      }
+    }
+    throw new Error('Failed to fetch Bitcoin (BTC) balance from mempool.space / blockstream.info.');
+  }
 
-  const tokenRaw = tokenHex && tokenHex !== '0x' ? BigInt(tokenHex) : 0n;
-  const nativeRaw = nativeHex && nativeHex !== '0x' ? BigInt(nativeHex) : 0n;
+  if (network.family === 'tron') {
+    // 1. Try TronGrid Account API first
+    try {
+      const tgRes = await fetch(`https://api.trongrid.io/v1/accounts/${encodeURIComponent(trimmed)}`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      if (tgRes.ok) {
+        const tgJson = await safeParseExternalJson(tgRes, 'TronGrid');
+        const acct = Array.isArray(tgJson.data) && tgJson.data[0] ? tgJson.data[0] : {};
+        const trxSun = BigInt(String(acct.balance || 0));
+        let usdtRaw = 0n;
+        if (Array.isArray(acct.trc20)) {
+          for (const entry of acct.trc20) {
+            if (entry && entry[network.contractAddress] !== undefined) {
+              usdtRaw = BigInt(String(entry[network.contractAddress]));
+              break;
+            }
+          }
+        }
+        return {
+          usdtBalance: formatTokenUnits(usdtRaw, network.decimals),
+          nativeBalance: formatTokenUnits(trxSun, 6),
+          nativeSymbol: network.nativeSymbol,
+          source: 'trongrid_api',
+        };
+      }
+    } catch {
+      // Fallback to Tron JSON-RPC / TronScan below
+    }
 
-  return {
-    usdtBalance: formatTokenUnits(tokenRaw, network.decimals),
-    nativeBalance: formatTokenUnits(nativeRaw, 18),
-    nativeSymbol: network.nativeSymbol,
-    source: 'evm_json_rpc',
-  };
+    // 2. Try TRON PublicNode JSON-RPC (no API key, no 429)
+    try {
+      const walletHex = tronBase58ToEvmHex(trimmed);
+      const contractHex = tronBase58ToEvmHex(network.contractAddress);
+      const paddedAddr = walletHex.slice(2).padStart(64, '0');
+      const [tokenHex, nativeHex] = await Promise.all([
+        evmRpcCall(TRON_PUBLIC_RPC_URLS, 'eth_call', [{ to: contractHex, data: `0x70a08231${paddedAddr}` }, 'latest']),
+        evmRpcCall(TRON_PUBLIC_RPC_URLS, 'eth_getBalance', [walletHex, 'latest']),
+      ]);
+      const tokenRaw = tokenHex && tokenHex !== '0x' ? BigInt(tokenHex) : 0n;
+      const trxSun = nativeHex && nativeHex !== '0x' ? BigInt(nativeHex) : 0n;
+      return {
+        usdtBalance: formatTokenUnits(tokenRaw, network.decimals),
+        nativeBalance: formatTokenUnits(trxSun, 6),
+        nativeSymbol: network.nativeSymbol,
+        source: 'tron_json_rpc',
+      };
+    } catch {
+      // Fallback to TronScan Account V2 below
+    }
+
+    // 3. TronScan Account V2 fallback
+    const res = await fetch(`https://apilist.tronscanapi.com/api/accountv2?address=${encodeURIComponent(trimmed)}`, {
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) {
+      throw new Error(`TRON nodes unavailable (HTTP ${res.status})`);
+    }
+    const data = await safeParseExternalJson(res, 'TronScan');
+    const trxSun = BigInt(String(data.balance || 0));
+    const nativeBalance = formatTokenUnits(trxSun, 6);
+    let usdtBalance = 0;
+    const trc20List = Array.isArray(data.trc20token_balances) ? data.trc20token_balances : [];
+    const usdtToken = trc20List.find((t: any) => t.tokenId === network.contractAddress);
+    if (usdtToken && usdtToken.balance) {
+      usdtBalance = formatTokenUnits(BigInt(String(usdtToken.balance)), network.decimals);
+    }
+    return {
+      usdtBalance,
+      nativeBalance,
+      nativeSymbol: network.nativeSymbol,
+      source: 'tronscan_api',
+    };
+  }
+
+  // EVM balanceOf(address) + eth_getBalance (JSON-RPC primary, Etherscan V2 API fallback)
+  try {
+    const paddedAddr = trimmed.toLowerCase().replace(/^0x/, '').padStart(64, '0');
+    const callData = `0x70a08231${paddedAddr}`;
+    const [tokenHex, nativeHex] = await Promise.all([
+      evmRpcCall(network.rpcUrls, 'eth_call', [{ to: network.contractAddress, data: callData }, 'latest']),
+      evmRpcCall(network.rpcUrls, 'eth_getBalance', [trimmed, 'latest']),
+    ]);
+
+    const tokenRaw = tokenHex && tokenHex !== '0x' ? BigInt(tokenHex) : 0n;
+    const nativeRaw = nativeHex && nativeHex !== '0x' ? BigInt(nativeHex) : 0n;
+
+    return {
+      usdtBalance: formatTokenUnits(tokenRaw, network.decimals),
+      nativeBalance: formatTokenUnits(nativeRaw, 18),
+      nativeSymbol: network.nativeSymbol,
+      source: 'evm_json_rpc',
+    };
+  } catch (rpcErr) {
+    const etherscanKey = process.env.ETHERSCAN_API_KEY?.trim();
+    if (!etherscanKey || !network.chainId) {
+      throw rpcErr;
+    }
+
+    const [tokenRes, nativeRes] = await Promise.all([
+      fetch(
+        `https://api.etherscan.io/v2/api?chainid=${network.chainId}&module=account&action=tokenbalance&contractaddress=${encodeURIComponent(network.contractAddress)}&address=${encodeURIComponent(trimmed)}&tag=latest&apikey=${encodeURIComponent(etherscanKey)}`,
+        { signal: AbortSignal.timeout(8000) }
+      ),
+      fetch(
+        `https://api.etherscan.io/v2/api?chainid=${network.chainId}&module=account&action=balance&address=${encodeURIComponent(trimmed)}&tag=latest&apikey=${encodeURIComponent(etherscanKey)}`,
+        { signal: AbortSignal.timeout(8000) }
+      ),
+    ]);
+
+    if (!tokenRes.ok || !nativeRes.ok) {
+      throw rpcErr;
+    }
+    const [tokenJson, nativeJson] = await Promise.all([
+      safeParseExternalJson(tokenRes, 'Etherscan Token Balance'),
+      safeParseExternalJson(nativeRes, 'Etherscan Native Balance'),
+    ]);
+    if (String(nativeJson?.status) !== '1' || String(tokenJson?.status) !== '1') {
+      throw rpcErr;
+    }
+
+    const tokenRaw = BigInt(String(tokenJson.result || '0'));
+    const nativeRaw = BigInt(String(nativeJson.result || '0'));
+
+    return {
+      usdtBalance: formatTokenUnits(tokenRaw, network.decimals),
+      nativeBalance: formatTokenUnits(nativeRaw, 18),
+      nativeSymbol: network.nativeSymbol,
+      source: 'etherscan_v2_api',
+    };
+  }
 }
 
 export interface UsdtTransferItem {
@@ -512,6 +759,153 @@ async function fetchRecentUsdtTransfers(
 ): Promise<{ transfers: UsdtTransferItem[]; source: string }> {
   const trimmed = address.trim();
 
+  if (network.family === 'sol') {
+    try {
+      const tokRes = await evmRpcCall(network.rpcUrls, 'getTokenAccountsByOwner', [
+        trimmed,
+        { mint: network.contractAddress },
+        { encoding: 'jsonParsed' },
+      ]).catch(() => ({ value: [] }));
+      const tokenPubkeys = (Array.isArray(tokRes?.value) ? tokRes.value : [])
+        .map((a: any) => String(a?.pubkey || ''))
+        .filter(Boolean);
+      const queryAddr = tokenPubkeys[0] || trimmed;
+
+      const sigs = await evmRpcCall(network.rpcUrls, 'getSignaturesForAddress', [
+        queryAddr,
+        { limit: 8 },
+      ]);
+      const validSigs = (Array.isArray(sigs) ? sigs : []).filter((s: any) => !s?.err && s?.signature).slice(0, 6);
+      const txs = await Promise.all(
+        validSigs.map((s: any) =>
+          evmRpcCall(network.rpcUrls, 'getTransaction', [
+            s.signature,
+            { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' },
+          ]).catch(() => null)
+        )
+      );
+
+      const transfers: UsdtTransferItem[] = [];
+      for (let i = 0; i < validSigs.length; i++) {
+        const tx = txs[i];
+        const sig = String(validSigs[i].signature);
+        if (!tx || tx.meta?.err) continue;
+        const accountKeys: string[] = (tx.transaction?.message?.accountKeys || []).map((k: any) =>
+          typeof k === 'string' ? k : String(k?.pubkey || '')
+        );
+        const preList = (tx.meta?.preTokenBalances || []).filter((b: any) => b?.mint === network.contractAddress);
+        const postList = (tx.meta?.postTokenBalances || []).filter((b: any) => b?.mint === network.contractAddress);
+
+        const deltaByOwner = new Map<string, { delta: bigint; accountKey: string }>();
+        for (const p of preList) {
+          const owner = String(p?.owner || '');
+          const ak = accountKeys[p.accountIndex] || '';
+          const key = owner || ak;
+          if (!key) continue;
+          const prev = deltaByOwner.get(key) || { delta: 0n, accountKey: ak };
+          prev.delta -= BigInt(String(p?.uiTokenAmount?.amount || 0));
+          deltaByOwner.set(key, prev);
+        }
+        for (const p of postList) {
+          const owner = String(p?.owner || '');
+          const ak = accountKeys[p.accountIndex] || '';
+          const key = owner || ak;
+          if (!key) continue;
+          const prev = deltaByOwner.get(key) || { delta: 0n, accountKey: ak };
+          prev.delta += BigInt(String(p?.uiTokenAmount?.amount || 0));
+          deltaByOwner.set(key, prev);
+        }
+
+        let targetDelta = 0n;
+        let sender = '';
+        let receiver = '';
+        for (const [owner, info] of deltaByOwner.entries()) {
+          if (info.delta < 0n && !sender) sender = owner;
+          if (info.delta > 0n && !receiver) receiver = owner;
+          // Strictly case-sensitive match for SOL addresses
+          if (owner === trimmed || info.accountKey === trimmed) {
+            targetDelta += info.delta;
+          }
+        }
+
+        if (targetDelta === 0n && deltaByOwner.size === 0) continue;
+        const rawAmt = targetDelta !== 0n ? (targetDelta > 0n ? targetDelta : -targetDelta) : 0n;
+        if (rawAmt === 0n) continue;
+        transfers.push({
+          txHash: sig,
+          fromAddress: sender,
+          toAddress: targetDelta > 0n ? trimmed : receiver,
+          amountUsdt: formatTokenUnits(rawAmt, network.decimals),
+          direction: targetDelta >= 0n ? 'in' : 'out',
+          blockNumber: tx.slot ? Number(tx.slot) : undefined,
+          timestampIso: tx.blockTime ? new Date(Number(tx.blockTime) * 1000).toISOString() : undefined,
+          explorerUrl: `${network.explorerTxBase}${sig}`,
+        });
+      }
+
+      return { transfers, source: 'solana_mainnet_rpc' };
+    } catch {
+      return { transfers: [], source: 'solana_rpc_unavailable' };
+    }
+  }
+
+  if (network.family === 'btc') {
+    for (const apiBase of network.rpcUrls) {
+      try {
+        const res = await fetch(`${apiBase}/address/${encodeURIComponent(trimmed)}/txs`, {
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) continue;
+        const rows = await safeParseExternalJson(res, apiBase);
+        if (!Array.isArray(rows)) continue;
+        const targetLower = trimmed.toLowerCase();
+        const transfers: UsdtTransferItem[] = rows.slice(0, 10).map((tx: any) => {
+          const vouts = Array.isArray(tx.vout) ? tx.vout : [];
+          const vins = Array.isArray(tx.vin) ? tx.vin : [];
+          let receivedSats = 0n;
+          let sentSats = 0n;
+          for (const out of vouts) {
+            if (String(out?.scriptpubkey_address || '').toLowerCase() === targetLower) {
+              receivedSats += BigInt(String(out?.value || 0));
+            }
+          }
+          for (const inp of vins) {
+            if (String(inp?.prevout?.scriptpubkey_address || '').toLowerCase() === targetLower) {
+              sentSats += BigInt(String(inp?.prevout?.value || 0));
+            }
+          }
+          const isIncoming = receivedSats >= sentSats;
+          const netSats = isIncoming ? receivedSats : sentSats - receivedSats;
+          const fromAddress = String(vins[0]?.prevout?.scriptpubkey_address || '');
+          const firstNonSelfOut = vouts.find(
+            (o: any) => String(o?.scriptpubkey_address || '').toLowerCase() !== targetLower
+          );
+          const toAddress = isIncoming
+            ? trimmed
+            : String(firstNonSelfOut?.scriptpubkey_address || vouts[0]?.scriptpubkey_address || '');
+          const txHash = String(tx.txid || '');
+          return {
+            txHash,
+            fromAddress,
+            toAddress,
+            amountUsdt: formatTokenUnits(netSats > 0n ? netSats : 0n, 8),
+            direction: isIncoming ? 'in' : 'out',
+            blockNumber: tx.status?.block_height ? Number(tx.status.block_height) : undefined,
+            timestampIso: tx.status?.block_time ? new Date(Number(tx.status.block_time) * 1000).toISOString() : undefined,
+            explorerUrl: `${network.explorerTxBase}${txHash}`,
+          };
+        });
+        return {
+          transfers,
+          source: apiBase.includes('mempool') ? 'mempool_space_api' : 'blockstream_api',
+        };
+      } catch {
+        // try next BTC explorer
+      }
+    }
+    return { transfers: [], source: 'btc_unavailable' };
+  }
+
   if (network.family === 'tron') {
     try {
       const res = await fetch(
@@ -519,7 +913,7 @@ async function fetchRecentUsdtTransfers(
         { signal: AbortSignal.timeout(7000) }
       );
       if (res.ok) {
-        const json = await res.json();
+        const json = await safeParseExternalJson(res, 'TronGrid TRC20');
         const rows = Array.isArray(json.data) ? json.data : [];
         const transfers: UsdtTransferItem[] = rows.map((row: any) => {
           const decimals = Number(row.token_info?.decimals ?? network.decimals);
@@ -543,33 +937,78 @@ async function fetchRecentUsdtTransfers(
       // fallback below
     }
 
-    const tsRes = await fetch(
-      `https://apilist.tronscanapi.com/api/token_trc20/transfers?limit=10&relatedAddress=${encodeURIComponent(trimmed)}&contract_address=${encodeURIComponent(network.contractAddress)}`,
-      { signal: AbortSignal.timeout(7000) }
-    );
-    if (tsRes.ok) {
-      const tsJson = await tsRes.json();
-      const rows = Array.isArray(tsJson.token_transfers) ? tsJson.token_transfers : [];
-      const transfers: UsdtTransferItem[] = rows.map((row: any) => {
-        const decimals = Number(row.tokenInfo?.tokenDecimal ?? network.decimals);
-        const amountUsdt = formatTokenUnits(BigInt(String(row.quant || '0')), decimals);
-        const fromAddress = String(row.from_address || '');
-        const toAddress = String(row.to_address || '');
-        const txHash = String(row.transaction_id || '');
+    try {
+      const tsRes = await fetch(
+        `https://apilist.tronscanapi.com/api/token_trc20/transfers?limit=10&relatedAddress=${encodeURIComponent(trimmed)}&contract_address=${encodeURIComponent(network.contractAddress)}`,
+        { signal: AbortSignal.timeout(7000) }
+      );
+      if (tsRes.ok) {
+        const tsJson = await safeParseExternalJson(tsRes, 'TronScan TRC20');
+        const rows = Array.isArray(tsJson.token_transfers) ? tsJson.token_transfers : [];
+        const transfers: UsdtTransferItem[] = rows.map((row: any) => {
+          const decimals = Number(row.tokenInfo?.tokenDecimal ?? network.decimals);
+          const amountUsdt = formatTokenUnits(BigInt(String(row.quant || '0')), decimals);
+          const fromAddress = String(row.from_address || '');
+          const toAddress = String(row.to_address || '');
+          const txHash = String(row.transaction_id || '');
+          return {
+            txHash,
+            fromAddress,
+            toAddress,
+            amountUsdt,
+            direction: toAddress === trimmed ? 'in' : 'out',
+            blockNumber: row.block ? Number(row.block) : undefined,
+            timestampIso: row.block_ts ? new Date(Number(row.block_ts)).toISOString() : undefined,
+            explorerUrl: `${network.explorerTxBase}${txHash}`,
+          };
+        });
+        return { transfers, source: 'tronscan_trc20' };
+      }
+    } catch {
+      // Fallback to TRON JSON-RPC logs below
+    }
+
+    try {
+      const latestHex = await evmRpcCall(TRON_PUBLIC_RPC_URLS, 'eth_blockNumber', []);
+      const latestBlock = parseInt(String(latestHex || '0x0'), 16);
+      const fromBlock = Math.max(0, latestBlock - 1500);
+      const walletHex = tronBase58ToEvmHex(trimmed);
+      const contractHex = tronBase58ToEvmHex(network.contractAddress);
+      const paddedAddr = `0x${walletHex.slice(2).padStart(64, '0')}`;
+      const [inLogs, outLogs] = await Promise.all([
+        evmRpcCall(TRON_PUBLIC_RPC_URLS, 'eth_getLogs', [{
+          address: contractHex,
+          fromBlock: `0x${fromBlock.toString(16)}`,
+          toBlock: 'latest',
+          topics: [ERC20_TRANSFER_TOPIC, null, paddedAddr],
+        }]).catch(() => []),
+        evmRpcCall(TRON_PUBLIC_RPC_URLS, 'eth_getLogs', [{
+          address: contractHex,
+          fromBlock: `0x${fromBlock.toString(16)}`,
+          toBlock: 'latest',
+          topics: [ERC20_TRANSFER_TOPIC, paddedAddr],
+        }]).catch(() => []),
+      ]);
+      const merged = [...(Array.isArray(inLogs) ? inLogs : []), ...(Array.isArray(outLogs) ? outLogs : [])];
+      const transfers: UsdtTransferItem[] = merged.slice(0, 10).map((log: any) => {
+        const fromAddress = evmHexToTronBase58(`0x${String(log.topics?.[1] || '').slice(-40)}`);
+        const toAddress = evmHexToTronBase58(`0x${String(log.topics?.[2] || '').slice(-40)}`);
+        const rawValue = log.data && log.data !== '0x' ? BigInt(log.data) : 0n;
+        const txHash = String(log.transactionHash || '').replace(/^0x/i, '');
         return {
           txHash,
           fromAddress,
           toAddress,
-          amountUsdt,
+          amountUsdt: formatTokenUnits(rawValue, network.decimals),
           direction: toAddress === trimmed ? 'in' : 'out',
-          blockNumber: row.block ? Number(row.block) : undefined,
-          timestampIso: row.block_ts ? new Date(Number(row.block_ts)).toISOString() : undefined,
+          blockNumber: log.blockNumber ? parseInt(log.blockNumber, 16) : undefined,
           explorerUrl: `${network.explorerTxBase}${txHash}`,
         };
       });
-      return { transfers, source: 'tronscan_trc20' };
+      return { transfers, source: 'tron_json_rpc_logs' };
+    } catch {
+      return { transfers: [], source: 'tron_unavailable' };
     }
-    return { transfers: [], source: 'tron_unavailable' };
   }
 
   // 1. EVM: Etherscan V2 Unified API when ETHERSCAN_API_KEY is configured in environment
@@ -579,7 +1018,7 @@ async function fetchRecentUsdtTransfers(
       const url = `https://api.etherscan.io/v2/api?chainid=${network.chainId}&module=account&action=tokentx&contractaddress=${encodeURIComponent(network.contractAddress)}&address=${encodeURIComponent(trimmed)}&page=1&offset=10&sort=desc&apikey=${encodeURIComponent(etherscanKey)}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (res.ok) {
-        const json = await res.json();
+        const json = await safeParseExternalJson(res, 'Etherscan V2 tokentx');
         if (Array.isArray(json.result)) {
           const lowerTarget = trimmed.toLowerCase();
           const transfers: UsdtTransferItem[] = json.result.map((row: any) => {
@@ -616,7 +1055,7 @@ async function fetchRecentUsdtTransfers(
         { signal: AbortSignal.timeout(8000) }
       );
       if (res.ok) {
-        const json = await res.json();
+        const json = await safeParseExternalJson(res, 'Blockscout');
         const items = Array.isArray(json.items) ? json.items : [];
         const lowerTarget = trimmed.toLowerCase();
         const lowerContract = network.contractAddress.toLowerCase();
@@ -691,7 +1130,7 @@ async function fetchRecentUsdtTransfers(
   }
 }
 
-async function verifyOnChainUsdtTransaction(params: {
+export async function verifyOnChainUsdtTransaction(params: {
   network: UsdtNetworkConfig;
   txHash: string;
   expectedRecipient?: string;
@@ -700,6 +1139,353 @@ async function verifyOnChainUsdtTransaction(params: {
   const { network, expectedRecipient, minAmountUsdt } = params;
   const cleanHash = params.txHash.trim();
   const explorerUrl = `${network.explorerTxBase}${cleanHash}`;
+
+  if (network.family === 'sol') {
+    const minDeposit = network.minDepositAmount ?? 100;
+    const minConfirmations = network.minConfirmations ?? 1;
+    try {
+      const [tx, currentSlot] = await Promise.all([
+        evmRpcCall(network.rpcUrls, 'getTransaction', [
+          cleanHash,
+          { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' },
+        ]),
+        evmRpcCall(network.rpcUrls, 'getSlot', [{ commitment: 'confirmed' }]).catch(() => 0),
+      ]);
+
+      if (!tx) {
+        return {
+          verified: false,
+          status: 'not_found',
+          network: network.id,
+          networkName: network.name,
+          tokenSymbol: 'BC',
+          txHash: cleanHash,
+          minConfirmations,
+          explorerUrl,
+          message: 'Solana transaction signature not found or not confirmed yet.',
+        };
+      }
+
+      if (tx.meta?.err) {
+        return {
+          verified: false,
+          status: 'failed_on_chain',
+          network: network.id,
+          networkName: network.name,
+          tokenSymbol: 'BC',
+          txHash: cleanHash,
+          blockNumber: tx.slot ? Number(tx.slot) : undefined,
+          explorerUrl,
+          message: 'Solana transaction failed on-chain.',
+        };
+      }
+
+      const accountKeys: string[] = (tx.transaction?.message?.accountKeys || []).map((k: any) =>
+        typeof k === 'string' ? k : String(k?.pubkey || '')
+      );
+      const preList = (tx.meta?.preTokenBalances || []).filter((b: any) => b?.mint === network.contractAddress);
+      const postList = (tx.meta?.postTokenBalances || []).filter((b: any) => b?.mint === network.contractAddress);
+
+      const deltaByIndex = new Map<number, { owner: string; accountKey: string; delta: bigint }>();
+      for (const p of preList) {
+        const idx = Number(p.accountIndex);
+        const owner = String(p?.owner || '');
+        const ak = accountKeys[idx] || '';
+        const prev = deltaByIndex.get(idx) || { owner, accountKey: ak, delta: 0n };
+        prev.delta -= BigInt(String(p?.uiTokenAmount?.amount || 0));
+        deltaByIndex.set(idx, prev);
+      }
+      for (const p of postList) {
+        const idx = Number(p.accountIndex);
+        const owner = String(p?.owner || '');
+        const ak = accountKeys[idx] || '';
+        const prev = deltaByIndex.get(idx) || { owner, accountKey: ak, delta: 0n };
+        prev.delta += BigInt(String(p?.uiTokenAmount?.amount || 0));
+        deltaByIndex.set(idx, prev);
+      }
+
+      const positiveTransfers = Array.from(deltaByIndex.values()).filter((d) => d.delta > 0n);
+      const negativeTransfers = Array.from(deltaByIndex.values()).filter((d) => d.delta < 0n);
+
+      if (positiveTransfers.length === 0) {
+        return {
+          verified: false,
+          status: 'not_usdt_transfer',
+          network: network.id,
+          networkName: network.name,
+          tokenSymbol: 'BC',
+          txHash: cleanHash,
+          blockNumber: tx.slot ? Number(tx.slot) : undefined,
+          explorerUrl,
+          message: `Transaction confirmed on Solana, but contains no BC (${network.contractAddress}) SPL token transfer.`,
+        };
+      }
+
+      const slot = tx.slot ? Number(tx.slot) : undefined;
+      const confirmations = slot && Number(currentSlot) > 0 ? Math.max(1, Number(currentSlot) - slot + 1) : 1;
+      const timestampIso = tx.blockTime ? new Date(Number(tx.blockTime) * 1000).toISOString() : undefined;
+      const fromAddr = negativeTransfers[0]?.owner || negativeTransfers[0]?.accountKey || '';
+
+      let chosen = positiveTransfers[0];
+      if (expectedRecipient) {
+        const trimmedTarget = expectedRecipient.trim();
+        // SOL addresses are strictly case-sensitive!
+        const exact = positiveTransfers.find(
+          (t) => t.owner === trimmedTarget || t.accountKey === trimmedTarget
+        );
+        if (!exact) {
+          return {
+            verified: false,
+            status: 'recipient_mismatch',
+            network: network.id,
+            networkName: network.name,
+            tokenSymbol: 'BC',
+            txHash: cleanHash,
+            fromAddress: fromAddr,
+            toAddress: chosen.owner || chosen.accountKey,
+            amountUsdt: formatTokenUnits(chosen.delta, network.decimals),
+            contractAddress: network.contractAddress,
+            blockNumber: slot,
+            confirmations,
+            minConfirmations,
+            timestampIso,
+            explorerUrl,
+            message: `Recipient mismatch (SOL addresses are case-sensitive): sent to ${chosen.owner || chosen.accountKey}, expected ${trimmedTarget}.`,
+          };
+        }
+        chosen = exact;
+      }
+
+      const toAddr = chosen.owner || chosen.accountKey;
+      const amountBc = formatTokenUnits(chosen.delta, network.decimals);
+      const requiredMinimum = typeof minAmountUsdt === 'number' && minAmountUsdt > 0
+        ? Math.max(minDeposit, minAmountUsdt)
+        : minDeposit;
+
+      if (amountBc + 1e-9 < requiredMinimum) {
+        return {
+          verified: false,
+          status: 'underpaid',
+          network: network.id,
+          networkName: network.name,
+          tokenSymbol: 'BC',
+          txHash: cleanHash,
+          fromAddress: fromAddr,
+          toAddress: toAddr,
+          amountUsdt: amountBc,
+          contractAddress: network.contractAddress,
+          blockNumber: slot,
+          confirmations,
+          minConfirmations,
+          timestampIso,
+          explorerUrl,
+          message:
+            amountBc < minDeposit
+              ? `Deposit below minimum: ${amountBc} BC. Transfers below ${minDeposit} BC will not be credited.`
+              : `Underpaid: received ${amountBc} BC, expected at least ${requiredMinimum} BC.`,
+        };
+      }
+
+      return {
+        verified: true,
+        status: 'confirmed',
+        network: network.id,
+        networkName: network.name,
+        tokenSymbol: 'BC',
+        txHash: cleanHash,
+        fromAddress: fromAddr,
+        toAddress: toAddr,
+        amountUsdt: amountBc,
+        contractAddress: network.contractAddress,
+        blockNumber: slot,
+        confirmations,
+        minConfirmations,
+        timestampIso,
+        explorerUrl,
+        message: `Verified ${amountBc} BC deposit on Solana (${confirmations} slot confirmations).`,
+      };
+    } catch (err: any) {
+      return {
+        verified: false,
+        status: 'rpc_error',
+        network: network.id,
+        networkName: network.name,
+        tokenSymbol: 'BC',
+        txHash: cleanHash,
+        explorerUrl,
+        message: err?.message || 'Unable to query Solana Mainnet RPC node.',
+      };
+    }
+  }
+
+  if (network.family === 'btc') {
+    const bareHash = cleanHash.replace(/^0x/i, '').toLowerCase();
+    const btcExplorerUrl = `${network.explorerTxBase}${bareHash}`;
+    const minConfirmations = network.minConfirmations ?? 2;
+    const minDeposit = network.minDepositAmount ?? 0.00001;
+
+    for (const apiBase of network.rpcUrls) {
+      try {
+        const [txRes, tipRes] = await Promise.all([
+          fetch(`${apiBase}/tx/${encodeURIComponent(bareHash)}`, { signal: AbortSignal.timeout(8000) }),
+          fetch(`${apiBase}/blocks/tip/height`, { signal: AbortSignal.timeout(5000) }).catch(() => null),
+        ]);
+
+        if (txRes.status === 404) {
+          return {
+            verified: false,
+            status: 'not_found',
+            network: network.id,
+            networkName: network.name,
+            tokenSymbol: 'BTC',
+            txHash: bareHash,
+            minConfirmations,
+            explorerUrl: btcExplorerUrl,
+            message: 'Bitcoin transaction ID not found on network yet.',
+          };
+        }
+        if (!txRes.ok) continue;
+
+        const tx = await safeParseExternalJson(txRes, apiBase);
+        const tipHeight = tipRes && tipRes.ok ? Number(await tipRes.text()) : 0;
+        const blockHeight = tx?.status?.block_height ? Number(tx.status.block_height) : undefined;
+        const confirmations =
+          tx?.status?.confirmed && blockHeight && tipHeight > 0
+            ? Math.max(1, tipHeight - blockHeight + 1)
+            : tx?.status?.confirmed
+            ? 1
+            : 0;
+        const timestampIso = tx?.status?.block_time
+          ? new Date(Number(tx.status.block_time) * 1000).toISOString()
+          : undefined;
+
+        const vins = Array.isArray(tx?.vin) ? tx.vin : [];
+        const vouts = Array.isArray(tx?.vout) ? tx.vout : [];
+        const fromAddr = String(vins[0]?.prevout?.scriptpubkey_address || '').trim();
+
+        let toAddr = '';
+        let amountSats = 0n;
+
+        if (expectedRecipient) {
+          const targetLower = expectedRecipient.trim().toLowerCase();
+          for (const out of vouts) {
+            if (String(out?.scriptpubkey_address || '').trim().toLowerCase() === targetLower) {
+              toAddr = String(out.scriptpubkey_address).trim();
+              amountSats += BigInt(String(out?.value || 0));
+            }
+          }
+          if (amountSats === 0n) {
+            const fallbackOut = vouts.find((o: any) => Boolean(o?.scriptpubkey_address));
+            return {
+              verified: false,
+              status: 'recipient_mismatch',
+              network: network.id,
+              networkName: network.name,
+              tokenSymbol: 'BTC',
+              txHash: bareHash,
+              fromAddress: fromAddr,
+              toAddress: String(fallbackOut?.scriptpubkey_address || ''),
+              amountUsdt: formatTokenUnits(BigInt(String(fallbackOut?.value || 0)), 8),
+              contractAddress: network.contractAddress,
+              blockNumber: blockHeight,
+              confirmations,
+              minConfirmations,
+              timestampIso,
+              explorerUrl: btcExplorerUrl,
+              message: `Recipient mismatch: no BTC output found for ${expectedRecipient.trim()}.`,
+            };
+          }
+        } else {
+          const firstValidOut = vouts.find((o: any) => Boolean(o?.scriptpubkey_address));
+          toAddr = String(firstValidOut?.scriptpubkey_address || '').trim();
+          amountSats = BigInt(String(firstValidOut?.value || 0));
+        }
+
+        const amountBtc = formatTokenUnits(amountSats, 8);
+        const requiredMinimum = typeof minAmountUsdt === 'number' && minAmountUsdt > 0
+          ? Math.max(minDeposit, minAmountUsdt)
+          : minDeposit;
+
+        if (amountBtc + 1e-9 < requiredMinimum) {
+          return {
+            verified: false,
+            status: 'underpaid',
+            network: network.id,
+            networkName: network.name,
+            tokenSymbol: 'BTC',
+            txHash: bareHash,
+            fromAddress: fromAddr,
+            toAddress: toAddr,
+            amountUsdt: amountBtc,
+            contractAddress: network.contractAddress,
+            blockNumber: blockHeight,
+            confirmations,
+            minConfirmations,
+            timestampIso,
+            explorerUrl: btcExplorerUrl,
+            message:
+              amountBtc < minDeposit
+                ? `Deposit below minimum: ${amountBtc} BTC. Transfers below ${minDeposit} BTC will not be credited.`
+                : `Underpaid: received ${amountBtc} BTC, expected at least ${requiredMinimum} BTC.`,
+          };
+        }
+
+        if (confirmations < minConfirmations) {
+          return {
+            verified: false,
+            status: 'pending_confirmations',
+            network: network.id,
+            networkName: network.name,
+            tokenSymbol: 'BTC',
+            txHash: bareHash,
+            fromAddress: fromAddr,
+            toAddress: toAddr,
+            amountUsdt: amountBtc,
+            contractAddress: network.contractAddress,
+            blockNumber: blockHeight,
+            confirmations,
+            minConfirmations,
+            timestampIso,
+            explorerUrl: btcExplorerUrl,
+            message: `Found ${amountBtc} BTC transfer, waiting for confirmations (${confirmations}/${minConfirmations} confirmations).`,
+          };
+        }
+
+        return {
+          verified: true,
+          status: 'confirmed',
+          network: network.id,
+          networkName: network.name,
+          tokenSymbol: 'BTC',
+          txHash: bareHash,
+          fromAddress: fromAddr,
+          toAddress: toAddr,
+          amountUsdt: amountBtc,
+          contractAddress: network.contractAddress,
+          blockNumber: blockHeight,
+          confirmations,
+          minConfirmations,
+          timestampIso,
+          explorerUrl: btcExplorerUrl,
+          message: `Verified ${amountBtc} BTC deposit on Bitcoin (${confirmations} network confirmations).`,
+        };
+      } catch {
+        // try next BTC explorer
+      }
+    }
+
+    return {
+      verified: false,
+      status: 'rpc_error',
+      network: network.id,
+      networkName: network.name,
+      tokenSymbol: 'BTC',
+      txHash: bareHash,
+      minConfirmations,
+      explorerUrl: btcExplorerUrl,
+      message: 'Unable to reach Bitcoin mempool.space / blockstream explorer.',
+    };
+  }
 
   if (network.family === 'tron') {
     const bareHash = cleanHash.replace(/^0x/i, '');
@@ -710,7 +1496,7 @@ async function verifyOnChainUsdtTransaction(params: {
       });
 
       if (tsRes.ok) {
-        const tx = await tsRes.json();
+        const tx = await safeParseExternalJson(tsRes, 'TronScan tx-info');
         if (!tx || (!tx.hash && !tx.contractRet)) {
           return {
             verified: false,
@@ -831,44 +1617,165 @@ async function verifyOnChainUsdtTransaction(params: {
 
     try {
       const tgEventsRes = await fetch(`https://api.trongrid.io/v1/transactions/${encodeURIComponent(bareHash)}/events`, {
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(6000),
       });
-      if (!tgEventsRes.ok) {
+      if (tgEventsRes.ok) {
+        const tgData = await safeParseExternalJson(tgEventsRes, 'TronGrid events');
+        const events = Array.isArray(tgData.data) ? tgData.data : [];
+        const transferEvent = events.find(
+          (ev: any) =>
+            ev.event_name === 'Transfer' &&
+            String(ev.contract_address || '').trim() === network.contractAddress
+        );
+
+        if (!transferEvent) {
+          return {
+            verified: false,
+            status: events.length === 0 ? 'not_found' : 'not_usdt_transfer',
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            explorerUrl,
+            message: events.length === 0
+              ? 'Transaction not found on TronGrid yet.'
+              : 'No USDT TRC-20 Transfer event found in this transaction.',
+          };
+        }
+
+        const amountUsdt = formatTokenUnits(BigInt(String(transferEvent.result?.value || '0')), network.decimals);
+        const rawFrom = String(transferEvent.result?.from || '').trim();
+        const rawTo = String(transferEvent.result?.to || '').trim();
+        const fromAddr = /^0x[0-9a-fA-F]{40}$/.test(rawFrom) ? evmHexToTronBase58(rawFrom) : rawFrom;
+        const toAddr = /^0x[0-9a-fA-F]{40}$/.test(rawTo) ? evmHexToTronBase58(rawTo) : rawTo;
+
+        if (expectedRecipient && toAddr !== expectedRecipient.trim()) {
+          return {
+            verified: false,
+            status: 'recipient_mismatch',
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            fromAddress: fromAddr,
+            toAddress: toAddr,
+            amountUsdt,
+            contractAddress: network.contractAddress,
+            blockNumber: transferEvent.block_number,
+            explorerUrl,
+            message: `Recipient mismatch: sent to ${toAddr}, expected ${expectedRecipient.trim()}.`,
+          };
+        }
+
+        if (typeof minAmountUsdt === 'number' && minAmountUsdt > 0 && amountUsdt + 0.000001 < minAmountUsdt) {
+          return {
+            verified: false,
+            status: 'underpaid',
+            network: network.id,
+            networkName: network.name,
+            txHash: bareHash,
+            fromAddress: fromAddr,
+            toAddress: toAddr,
+            amountUsdt,
+            contractAddress: network.contractAddress,
+            blockNumber: transferEvent.block_number,
+            explorerUrl,
+            message: `Underpaid: received ${amountUsdt} USDT, expected ${minAmountUsdt} USDT.`,
+          };
+        }
+
+        return {
+          verified: true,
+          status: 'confirmed',
+          network: network.id,
+          networkName: network.name,
+          txHash: bareHash,
+          fromAddress: fromAddr,
+          toAddress: toAddr,
+          amountUsdt,
+          contractAddress: network.contractAddress,
+          blockNumber: transferEvent.block_number,
+          confirmations: 1,
+          timestampIso: transferEvent.block_timestamp ? new Date(transferEvent.block_timestamp).toISOString() : undefined,
+          explorerUrl,
+          message: `Verified ${amountUsdt} USDT TRC-20 transfer via TronGrid.`,
+        };
+      }
+    } catch {
+      // Fallback to TRON PublicNode JSON-RPC below
+    }
+
+    // 3. Final fallback: TRON PublicNode JSON-RPC receipt lookup (no 401/429 limits)
+    try {
+      const rpcTxHash = bareHash.startsWith('0x') ? bareHash : `0x${bareHash}`;
+      const contractHex = tronBase58ToEvmHex(network.contractAddress).toLowerCase();
+      const [receipt, latestBlockHex] = await Promise.all([
+        evmRpcCall(TRON_PUBLIC_RPC_URLS, 'eth_getTransactionReceipt', [rpcTxHash]),
+        evmRpcCall(TRON_PUBLIC_RPC_URLS, 'eth_blockNumber', []),
+      ]);
+
+      if (!receipt) {
         return {
           verified: false,
-          status: 'rpc_error',
+          status: 'not_found',
           network: network.id,
           networkName: network.name,
           txHash: bareHash,
           explorerUrl,
-          message: `TRON explorer returned HTTP ${tgEventsRes.status}.`,
+          message: 'Transaction not found or still pending on TRON network.',
         };
       }
-      const tgData = await tgEventsRes.json();
-      const events = Array.isArray(tgData.data) ? tgData.data : [];
-      const transferEvent = events.find(
-        (ev: any) =>
-          ev.event_name === 'Transfer' &&
-          String(ev.contract_address || '').trim() === network.contractAddress
-      );
 
-      if (!transferEvent) {
+      if (receipt.status !== '0x1') {
         return {
           verified: false,
-          status: events.length === 0 ? 'not_found' : 'not_usdt_transfer',
+          status: 'failed_on_chain',
           network: network.id,
           networkName: network.name,
           txHash: bareHash,
+          blockNumber: receipt.blockNumber ? parseInt(receipt.blockNumber, 16) : undefined,
           explorerUrl,
-          message: events.length === 0
-            ? 'Transaction not found on TronGrid yet.'
-            : 'No USDT TRC-20 Transfer event found in this transaction.',
+          message: `TRON transaction reverted or failed (status: ${receipt.status}).`,
         };
       }
 
-      const amountUsdt = formatTokenUnits(BigInt(String(transferEvent.result?.value || '0')), network.decimals);
-      const fromAddr = String(transferEvent.result?.from || '');
-      const toAddr = String(transferEvent.result?.to || '');
+      const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
+      const transferLogs = logs.filter((log: any) => {
+        const isTransferTopic =
+          Array.isArray(log.topics) &&
+          log.topics.length >= 3 &&
+          String(log.topics[0]).toLowerCase() === ERC20_TRANSFER_TOPIC;
+        if (!isTransferTopic) return false;
+        return String(log.address || '').toLowerCase() === contractHex;
+      });
+
+      if (transferLogs.length === 0) {
+        return {
+          verified: false,
+          status: 'not_usdt_transfer',
+          network: network.id,
+          networkName: network.name,
+          txHash: bareHash,
+          blockNumber: receipt.blockNumber ? parseInt(receipt.blockNumber, 16) : undefined,
+          explorerUrl,
+          message: 'Transaction exists on TRON, but contains no USDT TRC-20 transfer event.',
+        };
+      }
+
+      let chosenLog = transferLogs[0];
+      if (expectedRecipient) {
+        const matched = transferLogs.find((log: any) => {
+          const logTo = evmHexToTronBase58(`0x${String(log.topics[2]).slice(-40)}`);
+          return logTo === expectedRecipient.trim();
+        });
+        if (matched) chosenLog = matched;
+      }
+
+      const fromAddr = evmHexToTronBase58(`0x${String(chosenLog.topics[1]).slice(-40)}`);
+      const toAddr = evmHexToTronBase58(`0x${String(chosenLog.topics[2]).slice(-40)}`);
+      const rawValue = chosenLog.data && chosenLog.data !== '0x' ? BigInt(chosenLog.data) : 0n;
+      const amountUsdt = formatTokenUnits(rawValue, network.decimals);
+      const txBlock = receipt.blockNumber ? parseInt(receipt.blockNumber, 16) : 0;
+      const latestBlock = latestBlockHex ? parseInt(latestBlockHex, 16) : txBlock;
+      const confirmations = txBlock > 0 ? Math.max(1, latestBlock - txBlock + 1) : 1;
 
       if (expectedRecipient && toAddr !== expectedRecipient.trim()) {
         return {
@@ -881,7 +1788,8 @@ async function verifyOnChainUsdtTransaction(params: {
           toAddress: toAddr,
           amountUsdt,
           contractAddress: network.contractAddress,
-          blockNumber: transferEvent.block_number,
+          blockNumber: txBlock,
+          confirmations,
           explorerUrl,
           message: `Recipient mismatch: sent to ${toAddr}, expected ${expectedRecipient.trim()}.`,
         };
@@ -898,9 +1806,10 @@ async function verifyOnChainUsdtTransaction(params: {
           toAddress: toAddr,
           amountUsdt,
           contractAddress: network.contractAddress,
-          blockNumber: transferEvent.block_number,
+          blockNumber: txBlock,
+          confirmations,
           explorerUrl,
-          message: `Underpaid: received ${amountUsdt} USDT, expected ${minAmountUsdt} USDT.`,
+          message: `Underpaid: received ${amountUsdt} USDT, expected at least ${minAmountUsdt} USDT.`,
         };
       }
 
@@ -914,11 +1823,10 @@ async function verifyOnChainUsdtTransaction(params: {
         toAddress: toAddr,
         amountUsdt,
         contractAddress: network.contractAddress,
-        blockNumber: transferEvent.block_number,
-        confirmations: 1,
-        timestampIso: transferEvent.block_timestamp ? new Date(transferEvent.block_timestamp).toISOString() : undefined,
+        blockNumber: txBlock,
+        confirmations,
         explorerUrl,
-        message: `Verified ${amountUsdt} USDT TRC-20 transfer via TronGrid.`,
+        message: `Verified ${amountUsdt} USDT TRC-20 transfer on TRON (${confirmations} block confirmations).`,
       };
     } catch (err: any) {
       return {
@@ -943,6 +1851,43 @@ async function verifyOnChainUsdtTransaction(params: {
     ]);
 
     if (!receipt) {
+      let pendingTx: any = null;
+      try {
+        pendingTx = await evmRpcCall(network.rpcUrls, 'eth_getTransactionByHash', [evmHash]);
+      } catch {
+        pendingTx = null;
+      }
+
+      if (pendingTx && pendingTx.hash && !pendingTx.blockNumber) {
+        const nonce = pendingTx.nonce ? parseInt(pendingTx.nonce, 16) : undefined;
+        const rawGasHex = pendingTx.maxFeePerGas || pendingTx.gasPrice;
+        let gasPriceGwei: number | undefined;
+        if (rawGasHex && typeof rawGasHex === 'string') {
+          try {
+            gasPriceGwei = Math.round((Number(BigInt(rawGasHex)) / 1e9) * 100) / 100;
+          } catch {
+            gasPriceGwei = undefined;
+          }
+        }
+        return {
+          verified: false,
+          status: 'pending_confirmations',
+          pendingMempool: true,
+          network: network.id,
+          networkName: network.name,
+          txHash: evmHash,
+          fromAddress: pendingTx.from || undefined,
+          toAddress: pendingTx.to || undefined,
+          nonce,
+          gasPriceGwei,
+          confirmations: 0,
+          explorerUrl: evmExplorerUrl,
+          message: `Transaction is pending in the ${network.name} mempool${nonce !== undefined ? ` (Nonce #${nonce}${gasPriceGwei !== undefined ? ` · ${gasPriceGwei} Gwei` : ''})` : ''}.`,
+          explorerServiceNote:
+            'Block explorers are read-only and do not process, expedite, cancel, or replace transactions. Use Speed Up / Cancel (same nonce with higher gas) in your wallet or contact your exchange.',
+        };
+      }
+
       return {
         verified: false,
         status: 'not_found',
@@ -950,7 +1895,9 @@ async function verifyOnChainUsdtTransaction(params: {
         networkName: network.name,
         txHash: evmHash,
         explorerUrl: evmExplorerUrl,
-        message: `Transaction not found or still pending on ${network.name}.`,
+        message: `Transaction not found or still queued off-chain before broadcast on ${network.name}.`,
+        explorerServiceNote:
+          'Block explorers are independent read-only services. If your withdrawal is pending inside an exchange or wallet platform, reach out to that provider directly (never share private keys or passwords).',
       };
     }
 
@@ -1072,7 +2019,7 @@ async function verifyOnChainUsdtTransaction(params: {
   }
 }
 
-async function dispatchSignedWebhook(
+export async function dispatchSignedWebhook(
   callbackUrl: string,
   payload: Record<string, any>
 ): Promise<'delivered' | 'failed' | 'blocked_ssrf'> {
@@ -1105,7 +2052,7 @@ async function dispatchSignedWebhook(
   }
 }
 
-function authenticateGatewayRequest(req: Request): {
+export function authenticateGatewayRequest(req: Request): {
   authorized: boolean;
   keyRecord?: StoredGatewayApiKey;
   mode?: 'live' | 'test';
@@ -1225,6 +2172,8 @@ export function createUsdtGatewayRouter(options: {
   router.post('/custom-gateway/wallets', (req: Request, res: Response) => {
     const tronAddress = normalizeWalletInput(String(req.body?.tronAddress || ''));
     const evmAddress = normalizeWalletInput(String(req.body?.evmAddress || ''));
+    const btcAddress = normalizeWalletInput(String(req.body?.btcAddress || ''));
+    const solAddress = normalizeWalletInput(String(req.body?.solAddress || ''));
     const defaultWebhookUrl = String(req.body?.defaultWebhookUrl || '').trim();
 
     if (tronAddress && !TRON_ADDR_REGEX.test(tronAddress)) {
@@ -1239,6 +2188,18 @@ export function createUsdtGatewayRouter(options: {
         error: 'Invalid EVM wallet address. Must start with "0x" and be 42 hex characters.',
       });
     }
+    if (btcAddress && !BTC_ADDR_REGEX.test(btcAddress)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid Bitcoin (BTC) wallet address. Must be a valid bc1..., 1..., or 3... address.',
+      });
+    }
+    if (solAddress && !SOL_ADDR_REGEX.test(solAddress)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid Solana (SOL) deposit address. Must be 32–44 Base58 characters (case-sensitive).',
+      });
+    }
     if (defaultWebhookUrl) {
       const check = validateSafePublicWebhookUrl(defaultWebhookUrl);
       if (!check.valid) {
@@ -1251,13 +2212,15 @@ export function createUsdtGatewayRouter(options: {
 
     merchantWalletConfig.tronAddress = tronAddress;
     merchantWalletConfig.evmAddress = evmAddress;
+    merchantWalletConfig.btcAddress = btcAddress;
+    merchantWalletConfig.solAddress = solAddress;
     merchantWalletConfig.defaultWebhookUrl = defaultWebhookUrl;
     persistRegistry(true);
 
     return res.json({
       success: true,
       wallets: merchantWalletConfig,
-      message: 'Merchant USDT wallet configuration saved.',
+      message: 'Merchant crypto wallet configuration saved.',
     });
   });
 
@@ -1288,6 +2251,8 @@ export function createUsdtGatewayRouter(options: {
       walletsConfigured: {
         tronTrc20: Boolean(merchantWalletConfig.tronAddress),
         evmNetworks: Boolean(merchantWalletConfig.evmAddress),
+        bitcoinBtc: Boolean(merchantWalletConfig.btcAddress),
+        solanaBc: Boolean(merchantWalletConfig.solAddress),
       },
       timestamp: new Date().toISOString(),
     });
@@ -1300,13 +2265,24 @@ export function createUsdtGatewayRouter(options: {
       return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
     }
 
-    const fallbackAddr = network.family === 'tron' ? merchantWalletConfig.tronAddress : merchantWalletConfig.evmAddress;
+    const fallbackAddr =
+      network.family === 'tron'
+        ? merchantWalletConfig.tronAddress
+        : network.family === 'btc'
+        ? merchantWalletConfig.btcAddress
+        : network.family === 'sol'
+        ? merchantWalletConfig.solAddress
+        : merchantWalletConfig.evmAddress;
     const rawAddr = String(req.query.address || fallbackAddr || '').trim();
     const address = normalizeWalletInput(rawAddr);
     if (!isValidAddressForNetwork(address, network)) {
       const formatHint =
         network.family === 'tron'
           ? 'Must start with "T" and be 34 Base58 characters (e.g. TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G), or save a TRON address in Merchant Wallets first.'
+          : network.family === 'btc'
+          ? 'Must be a valid Bitcoin address starting with "bc1", "1", or "3", or save a BTC address in Merchant Wallets first.'
+          : network.family === 'sol'
+          ? 'Must be a valid Solana Base58 address (32–44 characters, case-sensitive), or save a SOL address in Merchant Wallets first.'
           : 'Must start with "0x" and be 42 hex characters, or save an EVM address in Merchant Wallets first.';
       return res.status(400).json({
         success: false,
@@ -1320,6 +2296,7 @@ export function createUsdtGatewayRouter(options: {
         success: true,
         network: network.id,
         networkName: network.name,
+        tokenSymbol: network.tokenSymbol,
         address,
         contractAddress: network.contractAddress,
         usdtBalance: bal.usdtBalance,
@@ -1344,13 +2321,24 @@ export function createUsdtGatewayRouter(options: {
       return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
     }
 
-    const fallbackAddr = network.family === 'tron' ? merchantWalletConfig.tronAddress : merchantWalletConfig.evmAddress;
+    const fallbackAddr =
+      network.family === 'tron'
+        ? merchantWalletConfig.tronAddress
+        : network.family === 'btc'
+        ? merchantWalletConfig.btcAddress
+        : network.family === 'sol'
+        ? merchantWalletConfig.solAddress
+        : merchantWalletConfig.evmAddress;
     const rawAddr = String(req.query.address || fallbackAddr || '').trim();
     const address = normalizeWalletInput(rawAddr);
     if (!isValidAddressForNetwork(address, network)) {
       const formatHint =
         network.family === 'tron'
           ? 'Must start with "T" and be 34 Base58 characters.'
+          : network.family === 'btc'
+          ? 'Must be a valid Bitcoin address starting with "bc1", "1", or "3".'
+          : network.family === 'sol'
+          ? 'Must be a valid Solana Base58 address (32–44 chars, case-sensitive).'
           : 'Must start with "0x" and be 42 hex characters.';
       return res.status(400).json({
         success: false,
@@ -1364,6 +2352,7 @@ export function createUsdtGatewayRouter(options: {
         success: true,
         network: network.id,
         networkName: network.name,
+        tokenSymbol: network.tokenSymbol,
         address,
         source: data.source,
         etherscanApiConfigured: Boolean(process.env.ETHERSCAN_API_KEY?.trim()),
@@ -1374,7 +2363,7 @@ export function createUsdtGatewayRouter(options: {
     } catch (err: any) {
       return res.status(502).json({
         success: false,
-        error: err?.message || `Failed to load recent USDT transfers on ${network.name}.`,
+        error: err?.message || `Failed to load recent ${network.tokenSymbol} transfers on ${network.name}.`,
       });
     }
   });
@@ -1458,12 +2447,26 @@ export function createUsdtGatewayRouter(options: {
       return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
     }
 
-    const amountUsdt = Math.round((Number(req.body?.amountUsdt) || 0) * 1000000) / 1000000;
+    const roundFactor = network.family === 'btc' ? 100000000 : 1000000;
+    const amountUsdt = Math.round((Number(req.body?.amountUsdt) || 0) * roundFactor) / roundFactor;
     if (!Number.isFinite(amountUsdt) || amountUsdt <= 0) {
-      return res.status(400).json({ success: false, error: 'amountUsdt must be greater than 0.' });
+      return res.status(400).json({ success: false, error: `Amount must be greater than 0 ${network.tokenSymbol}.` });
+    }
+    if (network.minDepositAmount && amountUsdt + 1e-9 < network.minDepositAmount) {
+      return res.status(400).json({
+        success: false,
+        error: `Transfers below ${network.minDepositAmount} ${network.tokenSymbol} will not be credited.`,
+      });
     }
 
-    const defaultAddr = network.family === 'tron' ? merchantWalletConfig.tronAddress : merchantWalletConfig.evmAddress;
+    const defaultAddr =
+      network.family === 'tron'
+        ? merchantWalletConfig.tronAddress
+        : network.family === 'btc'
+        ? merchantWalletConfig.btcAddress
+        : network.family === 'sol'
+        ? merchantWalletConfig.solAddress
+        : merchantWalletConfig.evmAddress;
     const recipientAddress = normalizeWalletInput(String(req.body?.recipientAddress || defaultAddr || ''));
     if (!isValidAddressForNetwork(recipientAddress, network)) {
       return res.status(400).json({
@@ -1483,15 +2486,21 @@ export function createUsdtGatewayRouter(options: {
       }
     }
 
-    const id = `inv_usdt_${crypto.randomBytes(6).toString('hex')}`;
+    const id = `inv_${network.family === 'btc' ? 'btc' : network.family === 'sol' ? 'bc' : 'usdt'}_${crypto.randomBytes(6).toString('hex')}`;
     const orderId = String(req.body?.orderId || `ORD-${Date.now().toString().slice(-6)}`).trim();
     const customerEmail = String(req.body?.customerEmail || 'customer@example.com').trim();
-    const description = String(req.body?.description || `${amountUsdt} USDT Payment (${network.shortName})`).trim();
+    const description = String(
+      req.body?.description || `${amountUsdt} ${network.tokenSymbol} Payment (${network.shortName})`
+    ).trim();
     const now = Date.now();
     const expiresAt = new Date(now + 30 * 60 * 1000).toISOString();
 
     const paymentUri =
-      network.family === 'tron'
+      network.family === 'btc'
+        ? `bitcoin:${recipientAddress}?amount=${amountUsdt}`
+        : network.family === 'sol'
+        ? `solana:${recipientAddress}?amount=${amountUsdt}&spl-token=${network.contractAddress}`
+        : network.family === 'tron'
         ? `tron:${recipientAddress}?amount=${amountUsdt}&token=${network.contractAddress}`
         : `ethereum:${network.contractAddress}@${network.chainId}/transfer?address=${recipientAddress}&uint256=${Math.round(amountUsdt * 10 ** Math.min(6, network.decimals))}`;
 
@@ -1499,6 +2508,7 @@ export function createUsdtGatewayRouter(options: {
       id,
       orderId,
       amountUsdt,
+      tokenSymbol: network.tokenSymbol,
       network: network.id,
       networkName: network.name,
       contractAddress: network.contractAddress,
@@ -1525,12 +2535,8 @@ export function createUsdtGatewayRouter(options: {
 
   router.post('/v1/usdt/verify-tx', requireGatewayAuth, async (req: Request, res: Response) => {
     const rawTxInput = String(req.body?.txHash || '').trim();
-    const txMatch = rawTxInput.match(/\b(?:0x)?[0-9a-fA-F]{64}\b/);
-    const txHash = TX_HASH_REGEX.test(rawTxInput)
-      ? rawTxInput
-      : txMatch && (rawTxInput.includes('http') || rawTxInput.includes('/') || rawTxInput.includes(' '))
-      ? txMatch[0]
-      : rawTxInput;
+    const hexMatch = rawTxInput.match(/\b(?:0x)?[0-9a-fA-F]{64}\b/);
+    const solSigMatch = rawTxInput.match(/\b[1-9A-HJ-NP-Za-km-z]{64,96}\b/);
 
     const invoiceId = req.body?.invoiceId ? String(req.body.invoiceId).trim() : '';
     const linkedInvoice = invoiceId ? usdtInvoices.find((i) => i.id === invoiceId) : undefined;
@@ -1541,22 +2547,47 @@ export function createUsdtGatewayRouter(options: {
       return res.status(400).json({ success: false, error: `Unsupported network: ${networkId}` });
     }
 
-    if (!TX_HASH_REGEX.test(txHash)) {
-      if (EVM_ADDR_REGEX.test(rawTxInput) || TRON_ADDR_REGEX.test(rawTxInput)) {
+    const txHash =
+      network.family === 'sol'
+        ? (SOL_TX_REGEX.test(rawTxInput)
+            ? rawTxInput
+            : solSigMatch && (rawTxInput.includes('http') || rawTxInput.includes('/') || rawTxInput.includes(' '))
+            ? solSigMatch[0]
+            : rawTxInput)
+        : (TX_HASH_REGEX.test(rawTxInput)
+            ? rawTxInput
+            : hexMatch && (rawTxInput.includes('http') || rawTxInput.includes('/') || rawTxInput.includes(' '))
+            ? hexMatch[0]
+            : rawTxInput);
+
+    const isValidSig = network.family === 'sol' ? SOL_TX_REGEX.test(txHash) : TX_HASH_REGEX.test(txHash);
+    if (!isValidSig) {
+      if (
+        EVM_ADDR_REGEX.test(rawTxInput) ||
+        TRON_ADDR_REGEX.test(rawTxInput) ||
+        BTC_ADDR_REGEX.test(rawTxInput) ||
+        (SOL_ADDR_REGEX.test(rawTxInput) && rawTxInput.length <= 44)
+      ) {
         return res.status(400).json({
           success: false,
-          error: 'You entered a wallet address (42/34 chars), not a transaction hash. Paste the 64-hex-char TxHash/TxID generated after sending USDT.',
+          error:
+            network.family === 'sol'
+              ? 'You entered a Solana wallet address, not a transaction signature. Paste the Base58 Tx Signature generated after sending BC.'
+              : `You entered a wallet address, not a transaction hash. Paste the 64-hex-char TxHash/TxID generated after sending ${network.tokenSymbol}.`,
         });
       }
-      if (rawTxInput.startsWith('inv_usdt_')) {
+      if (rawTxInput.startsWith('inv_usdt_') || rawTxInput.startsWith('inv_btc_') || rawTxInput.startsWith('inv_bc_')) {
         return res.status(400).json({
           success: false,
-          error: 'You entered an Invoice ID in the TxHash field. Paste the 64-hex-char blockchain TxHash instead.',
+          error: 'You entered an Invoice ID in the TxHash field. Paste the blockchain TxHash/Signature instead.',
         });
       }
       return res.status(400).json({
         success: false,
-        error: 'Invalid transaction hash format. Expected 64 hex characters (with optional 0x prefix).',
+        error:
+          network.family === 'sol'
+            ? 'Invalid Solana transaction signature format. Expected a Base58 signature (typically 87–88 characters).'
+            : 'Invalid transaction hash format. Expected 64 hex characters (with optional 0x prefix).',
       });
     }
 
@@ -1591,6 +2622,7 @@ export function createUsdtGatewayRouter(options: {
           txHash: verification.txHash,
           network: network.id,
           amountUsdt: verification.amountUsdt || linkedInvoice.amountUsdt,
+          tokenSymbol: network.tokenSymbol,
           customerEmail: linkedInvoice.customerEmail,
           description: linkedInvoice.description,
           fromAddress: verification.fromAddress,
@@ -1600,10 +2632,11 @@ export function createUsdtGatewayRouter(options: {
 
         if (linkedInvoice.callbackUrl) {
           linkedInvoice.webhookStatus = await dispatchSignedWebhook(linkedInvoice.callbackUrl, {
-            event: 'usdt.payment.confirmed',
+            event: `${network.tokenSymbol.toLowerCase()}.payment.confirmed`,
             invoiceId: linkedInvoice.id,
             orderId: linkedInvoice.orderId,
             network: network.id,
+            tokenSymbol: network.tokenSymbol,
             txHash: verification.txHash,
             amountUsdt: verification.amountUsdt,
             fromAddress: verification.fromAddress,
@@ -1621,12 +2654,13 @@ export function createUsdtGatewayRouter(options: {
     } else if (verification.verified) {
       // Standalone real tx verification also records into transaction ledger
       options.onVerifiedUsdtPayment({
-        invoiceId: `usdt_${verification.txHash.slice(0, 10)}`,
+        invoiceId: `${network.tokenSymbol.toLowerCase()}_${verification.txHash.slice(0, 10)}`,
         txHash: verification.txHash,
         network: network.id,
         amountUsdt: verification.amountUsdt || 0,
-        customerEmail: String(req.body?.customerEmail || 'crypto-payer@onchain.usdt'),
-        description: `Verified On-Chain USDT (${network.shortName})`,
+        tokenSymbol: network.tokenSymbol,
+        customerEmail: String(req.body?.customerEmail || `crypto-payer@onchain.${network.tokenSymbol.toLowerCase()}`),
+        description: `Verified On-Chain ${network.tokenSymbol} (${network.shortName})`,
         fromAddress: verification.fromAddress,
         toAddress: verification.toAddress,
         explorerUrl: verification.explorerUrl,

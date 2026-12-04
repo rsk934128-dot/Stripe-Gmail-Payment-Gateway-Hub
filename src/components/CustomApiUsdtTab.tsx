@@ -33,6 +33,9 @@ import {
   UsdtVerificationResponse,
 } from '../types';
 import { PaymentReceiptEmailData } from '../services/gmail';
+import { parseJsonResponse } from '../utils/safeFetchJson';
+import { BdtDepositPanel } from './BdtDepositPanel';
+import { BcTokenPage } from './BcTokenPage';
 
 interface UsdtTransferFeedItem {
   txHash: string;
@@ -90,6 +93,8 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   const [wallets, setWallets] = useState<MerchantUsdtWallets>({
     tronAddress: '',
     evmAddress: '',
+    btcAddress: '',
+    solAddress: '',
     defaultWebhookUrl: '',
   });
   const [savingWallets, setSavingWallets] = useState<boolean>(false);
@@ -106,6 +111,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   const [transfersResult, setTransfersResult] = useState<{
     network: string;
     networkName: string;
+    tokenSymbol?: string;
     address: string;
     source: string;
     explorerUrl: string;
@@ -144,6 +150,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   const [verifyError, setVerifyError] = useState<string | null>(null);
 
   // Misc UI State
+  const [gatewayCurrency, setGatewayCurrency] = useState<'bdt' | 'crypto' | 'bc-token'>('bdt');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [snippetLang, setSnippetLang] = useState<'curl' | 'fetch'>('curl');
   const [bdtPerUsdt, setBdtPerUsdt] = useState<number>(119.5);
@@ -153,12 +160,18 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     return `${window.location.origin}/api/v1/usdt`;
   }, []);
 
-  const extractWalletAddress = (raw: string): { address: string; family: 'evm' | 'tron' | null } => {
+  const extractWalletAddress = (raw: string): { address: string; family: 'evm' | 'tron' | 'btc' | 'sol' | null } => {
     const trimmed = raw.trim();
     const evmMatch = trimmed.match(/\b0x[0-9a-fA-F]{40}\b/);
     if (evmMatch) return { address: evmMatch[0], family: 'evm' };
+    const btcBech32Match = trimmed.match(/\bbc1[ac-hj-np-z02-9]{25,87}\b/i);
+    if (btcBech32Match) return { address: btcBech32Match[0], family: 'btc' };
     const tronMatch = trimmed.match(/\bT[1-9A-HJ-NP-Za-km-z]{33}\b/);
     if (tronMatch) return { address: tronMatch[0], family: 'tron' };
+    const btcLegacyMatch = trimmed.match(/\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b/);
+    if (btcLegacyMatch) return { address: btcLegacyMatch[0], family: 'btc' };
+    const solMatch = trimmed.match(/\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/);
+    if (solMatch) return { address: solMatch[0], family: 'sol' };
     return { address: raw, family: null };
   };
 
@@ -180,16 +193,16 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
       ]);
 
       if (netRes.ok) {
-        const netJson = await netRes.json();
+        const netJson = await parseJsonResponse(netRes);
         if (netJson.networks) setNetworks(netJson.networks);
       }
       if (keyRes.ok) {
-        const keyJson = await keyRes.json();
+        const keyJson = await parseJsonResponse(keyRes);
         setKeys(keyJson.keys || []);
         setHasEnvKey(Boolean(keyJson.hasEnvKey));
       }
       if (walRes.ok) {
-        const walJson = await walRes.json();
+        const walJson = await parseJsonResponse(walRes);
         if (walJson.wallets) {
           setWallets(walJson.wallets);
         }
@@ -198,7 +211,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
         }
       }
       if (fxRes.ok) {
-        const fxJson = await fxRes.json();
+        const fxJson = await parseJsonResponse(fxRes);
         if (fxJson?.rates?.BDT) {
           setBdtPerUsdt(fxJson.rates.BDT);
         }
@@ -238,7 +251,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = await parseJsonResponse(res);
         setInvoices(data.invoices || []);
       }
     } catch {
@@ -260,7 +273,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
           mode: overrideMode ?? newKeyMode,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (res.ok && data.apiKey) {
         setNewlyCreatedKey(data.apiKey);
         setActiveApiKey(data.apiKey);
@@ -322,7 +335,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
       const res = await fetch('/api/v1/usdt/health', {
         headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (res.ok && data.success) {
         setApiHealthResult({
           ok: true,
@@ -358,7 +371,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(wallets),
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok) {
         setWalletStatusMsg({ text: data.error || 'Failed to save wallets', ok: false });
       } else {
@@ -394,19 +407,41 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     }
     const targetNetwork = networkOverride ?? balanceNetwork;
     const netMeta = networks.find((n) => n.id === targetNetwork);
-    const isBalanceTron = netMeta ? netMeta.family === 'tron' : targetNetwork.startsWith('tron');
+    const family =
+      netMeta?.family ??
+      (targetNetwork.startsWith('tron')
+        ? 'tron'
+        : targetNetwork.startsWith('btc')
+        ? 'btc'
+        : targetNetwork.startsWith('sol')
+        ? 'sol'
+        : 'evm');
     const addrToUse =
       (addressOverride ?? balanceAddress).trim() ||
-      (isBalanceTron ? wallets.tronAddress : wallets.evmAddress);
+      (family === 'tron'
+        ? wallets.tronAddress
+        : family === 'btc'
+        ? wallets.btcAddress
+        : family === 'sol'
+        ? wallets.solAddress
+        : wallets.evmAddress);
 
     if (!addrToUse) {
       setBalanceError(
         lang === 'bn'
-          ? isBalanceTron
+          ? family === 'tron'
             ? 'চেক করার জন্য একটি বৈধ TRON (TRC-20) ওয়ালেট ঠিকানা লিখুন (T দিয়ে শুরু, ৩৪ অক্ষর)।'
+            : family === 'btc'
+            ? 'চেক করার জন্য একটি বৈধ Bitcoin (BTC) ওয়ালেট ঠিকানা লিখুন (bc1..., 1..., বা 3...)।'
+            : family === 'sol'
+            ? 'চেক করার জন্য একটি বৈধ Solana (SOL) ওয়ালেট ঠিকানা লিখুন (Case Sensitive, ৩২–৪৪ অক্ষর)।'
             : 'চেক করার জন্য একটি বৈধ EVM ওয়ালেট ঠিকানা লিখুন (0x দিয়ে শুরু, ৪২ অক্ষর)।'
-          : isBalanceTron
+          : family === 'tron'
           ? 'Enter a valid TRON (TRC-20) wallet address starting with "T" (34 characters).'
+          : family === 'btc'
+          ? 'Enter a valid Bitcoin (BTC) wallet address (bc1..., 1..., or 3...).'
+          : family === 'sol'
+          ? 'Enter a valid Solana (SOL) wallet address (case-sensitive Base58, 32–44 characters).'
           : 'Enter a valid EVM wallet address starting with "0x" (42 characters).'
       );
       return;
@@ -422,7 +457,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
           headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
         }
       );
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) {
         setBalanceError(data.error || 'Failed to fetch on-chain balance');
       } else {
@@ -449,19 +484,41 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     }
     const targetNetwork = networkOverride ?? balanceNetwork;
     const netMeta = networks.find((n) => n.id === targetNetwork);
-    const isBalanceTron = netMeta ? netMeta.family === 'tron' : targetNetwork.startsWith('tron');
+    const family =
+      netMeta?.family ??
+      (targetNetwork.startsWith('tron')
+        ? 'tron'
+        : targetNetwork.startsWith('btc')
+        ? 'btc'
+        : targetNetwork.startsWith('sol')
+        ? 'sol'
+        : 'evm');
     const addrToUse =
       (addressOverride ?? balanceAddress).trim() ||
-      (isBalanceTron ? wallets.tronAddress : wallets.evmAddress);
+      (family === 'tron'
+        ? wallets.tronAddress
+        : family === 'btc'
+        ? wallets.btcAddress
+        : family === 'sol'
+        ? wallets.solAddress
+        : wallets.evmAddress);
 
     if (!addrToUse) {
       setTransfersError(
         lang === 'bn'
-          ? isBalanceTron
+          ? family === 'tron'
             ? 'ট্রান্সফার দেখার জন্য একটি বৈধ TRON (TRC-20) ওয়ালেট ঠিকানা লিখুন।'
+            : family === 'btc'
+            ? 'ট্রান্সফার দেখার জন্য একটি বৈধ Bitcoin (BTC) ওয়ালেট ঠিকানা লিখুন।'
+            : family === 'sol'
+            ? 'ট্রান্সফার দেখার জন্য একটি বৈধ Solana (SOL) ওয়ালেট ঠিকানা লিখুন।'
             : 'ট্রান্সফার দেখার জন্য একটি বৈধ EVM ওয়ালেট ঠিকানা লিখুন (0x... ৪২ অক্ষর)।'
-          : isBalanceTron
+          : family === 'tron'
           ? 'Enter a valid TRON (TRC-20) wallet address to load transfers.'
+          : family === 'btc'
+          ? 'Enter a valid Bitcoin (BTC) wallet address to load transfers.'
+          : family === 'sol'
+          ? 'Enter a valid Solana (SOL) wallet address to load transfers.'
           : 'Enter a valid EVM wallet address (0x... 42 chars) to load transfers.'
       );
       return;
@@ -477,9 +534,9 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
           headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
         }
       );
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) {
-        setTransfersError(data.error || 'Failed to load recent USDT transfers');
+        setTransfersError(data.error || 'Failed to load recent transfers');
       } else {
         if (typeof data.etherscanApiConfigured === 'boolean') {
           setEtherscanApiConfigured(data.etherscanApiConfigured);
@@ -487,6 +544,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
         setTransfersResult({
           network: data.network,
           networkName: data.networkName,
+          tokenSymbol: data.tokenSymbol,
           address: data.address,
           source: data.source,
           explorerUrl: data.explorerUrl,
@@ -526,7 +584,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
       const res = await fetch(`/api/v1/usdt/scan?address=${encodeURIComponent(addrToUse)}`, {
         headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) {
         setScanError(data.error || 'Multi-chain scan failed');
       } else {
@@ -551,7 +609,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     }
   };
 
-  const routeWalletToLookup = (walletAddr: string, family: 'evm' | 'tron') => {
+  const routeWalletToLookup = (walletAddr: string, family: 'evm' | 'tron' | 'btc' | 'sol') => {
     setBalanceAddress(walletAddr);
     setBalanceError(null);
     setTransfersError(null);
@@ -562,6 +620,14 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
       setBalanceNetwork('tron-trc20');
       runBalanceLookup('tron-trc20', walletAddr);
       runRecentTransfersLookup('tron-trc20', walletAddr);
+    } else if (family === 'btc') {
+      setBalanceNetwork('btc-bitcoin');
+      runBalanceLookup('btc-bitcoin', walletAddr);
+      runRecentTransfersLookup('btc-bitcoin', walletAddr);
+    } else if (family === 'sol') {
+      setBalanceNetwork('sol-bc');
+      runBalanceLookup('sol-bc', walletAddr);
+      runRecentTransfersLookup('sol-bc', walletAddr);
     } else {
       runMultiChainScan(walletAddr, true);
     }
@@ -580,10 +646,24 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     }
 
     const netMeta = networks.find((n) => n.id === invoiceNetwork);
-    const isInvoiceTron = netMeta ? netMeta.family === 'tron' : invoiceNetwork.startsWith('tron');
+    const invFamily =
+      netMeta?.family ??
+      (invoiceNetwork.startsWith('tron')
+        ? 'tron'
+        : invoiceNetwork.startsWith('btc')
+        ? 'btc'
+        : invoiceNetwork.startsWith('sol')
+        ? 'sol'
+        : 'evm');
     const recipient =
       invoiceRecipient.trim() ||
-      (isInvoiceTron ? wallets.tronAddress : wallets.evmAddress);
+      (invFamily === 'tron'
+        ? wallets.tronAddress
+        : invFamily === 'btc'
+        ? wallets.btcAddress
+        : invFamily === 'sol'
+        ? wallets.solAddress
+        : wallets.evmAddress);
 
     if (!recipient) {
       setInvoiceError(
@@ -611,7 +691,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
           description: invoiceDesc,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Failed to create USDT invoice');
       }
@@ -678,7 +758,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
           customerEmail: invoiceEmail,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (res.status === 400 || res.status === 401) {
         setVerifyError(data.error || 'Verification request rejected');
         return;
@@ -712,8 +792,8 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   -H "Authorization: Bearer ${activeApiKey || 'gw_live_YOUR_API_KEY'}" \\
   -d '{
     "network": "${invoiceNetwork}",
-    "amountUsdt": ${invoiceAmount || 10},
-    "recipientAddress": "${invoiceRecipient || (selectedInvoiceNet?.family === 'tron' ? wallets.tronAddress || 'TYourTronWalletAddressHere...' : wallets.evmAddress || '0xYourEvmWalletAddressHere...')}",
+    "amountUsdt": ${invoiceAmount || (invoiceNetwork.startsWith('sol') ? 100 : 10)},
+    "recipientAddress": "${invoiceRecipient || (selectedInvoiceNet?.family === 'tron' ? wallets.tronAddress || 'TYourTronWalletAddressHere...' : selectedInvoiceNet?.family === 'btc' ? wallets.btcAddress || 'bc1qYourBtcAddressHere...' : selectedInvoiceNet?.family === 'sol' ? wallets.solAddress || 'BetRtv9KEPBUkp7MzqWrkV9g4Fi6Ub9EhoHhi5HXDzDJ' : wallets.evmAddress || '0xYourEvmWalletAddressHere...')}",
     "orderId": "ORDER-1001",
     "customerEmail": "buyer@example.com"
   }'`;
@@ -730,8 +810,12 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     invoiceId: "${verifyInvoiceId || 'inv_usdt_...'}"
   })
 });
-const data = await res.json();
-console.log("Verified:", data.verification.verified, data.verification.amountUsdt);`;
+const raw = await res.text();
+if (raw.trim().startsWith("<")) {
+  throw new Error(\`Expected JSON, received HTML (HTTP \${res.status}). Check URL/auth proxy.\`);
+}
+const data = JSON.parse(raw);
+console.log("Verified:", data.verification?.verified, data.verification?.amountUsdt);`;
 
   return (
     <div className="space-y-6 text-left max-w-6xl mx-auto">
@@ -758,9 +842,71 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
               : (lang === 'bn' ? 'API কী প্রয়োজন' : 'Key Required')}
           </span>
           <span className="text-slate-600">·</span>
-          <span className="text-slate-400 tabular-nums">{networks.length} Networks</span>
+          <span className="text-slate-400 tabular-nums">{networks.length} Crypto + 3 BDT</span>
         </div>
       </div>
+
+      {/* Currency Selector */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900 border border-slate-800 rounded-2xl px-4 py-3">
+        <div className="text-xs font-bold text-slate-200">
+          {lang === 'bn' ? 'কারেন্সি নির্বাচন করুন (Currency)' : 'Select Gateway Currency'}
+        </div>
+        <div className="flex items-center gap-1.5 p-1 bg-slate-950 border border-slate-800 rounded-xl text-xs font-semibold">
+          <button
+            type="button"
+            onClick={() => setGatewayCurrency('bdt')}
+            className={`px-4 py-2 rounded-lg transition cursor-pointer whitespace-nowrap ${
+              gatewayCurrency === 'bdt'
+                ? 'bg-emerald-600 text-white'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            BDT (NAGAD · BKASH · BKASH1)
+          </button>
+          <button
+            type="button"
+            onClick={() => setGatewayCurrency('crypto')}
+            className={`px-4 py-2 rounded-lg transition cursor-pointer whitespace-nowrap ${
+              gatewayCurrency === 'crypto'
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Crypto (USDT · BTC · BC)
+          </button>
+          <button
+            type="button"
+            onClick={() => setGatewayCurrency('bc-token')}
+            className={`px-4 py-2 rounded-lg transition cursor-pointer whitespace-nowrap ${
+              gatewayCurrency === 'bc-token'
+                ? 'bg-amber-600 text-white'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            $BC Staking (BCD)
+          </button>
+        </div>
+      </div>
+
+      {gatewayCurrency === 'bdt' && (
+        <BdtDepositPanel
+          activeApiKey={activeApiKey}
+          onRequireSessionKey={() => handleGenerateApiKey('Console Live Session', 'live')}
+          onDispatchReceiptModal={onDispatchReceiptModal}
+          isGmailConnected={isGmailConnected}
+          lang={lang}
+        />
+      )}
+
+      {gatewayCurrency === 'bc-token' && (
+        <BcTokenPage
+          activeApiKey={activeApiKey}
+          setActiveApiKey={setActiveApiKey}
+          onDispatchReceiptModal={onDispatchReceiptModal}
+          isGmailConnected={isGmailConnected}
+          lang={lang}
+        />
+      )}
 
       {/* ========================================================================= */}
       {/* 1. OWN GATEWAY API KEY & CONNECTION STUDIO */}
@@ -972,6 +1118,8 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
       {/* ========================================================================= */}
       {/* 2. MERCHANT WALLETS & LIVE ON-CHAIN BALANCE CHECKER */}
       {/* ========================================================================= */}
+      {gatewayCurrency === 'crypto' && (
+        <>
       <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
           <div>
@@ -981,8 +1129,8 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
               {lang === 'bn'
-                ? 'আপনার আসল TRON (TRC-20) বা EVM (BEP-20 / ERC-20 / Polygon / Arbitrum) ওয়ালেট সংযুক্ত করুন এবং সরাসরি ব্লকচেইন থেকে USDT ব্যালেন্স দেখুন।'
-                : 'Configure your TRON or EVM receiving wallets and inspect live USDT + gas balances directly from blockchain RPC nodes.'}
+                ? 'আপনার আসল TRON (TRC-20), EVM (BEP-20 / ERC-20 / Polygon / Arbitrum), Bitcoin (BTC) ও Solana (BC SPL) ওয়ালেট সংযুক্ত করুন এবং সরাসরি ব্লকচেইন থেকে ব্যালেন্স দেখুন।'
+                : 'Configure your TRON, EVM, Bitcoin (BTC), or Solana (BC SPL) receiving wallets and inspect live on-chain + gas balances directly from blockchain RPC nodes.'}
             </p>
           </div>
         </div>
@@ -1011,6 +1159,17 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                         lang === 'bn'
                           ? `"0x..." একটি EVM অ্যাড্রেস—এটিকে অটোমেটিকভাবে নিচের EVM Address ঘরে বসানো হয়েছে। Save বাটনে ক্লিক করুন।`
                           : `Detected EVM (0x...) address — placed into the EVM Address field below. Click Save.`,
+                    });
+                    return;
+                  }
+                  if (extracted.family === 'sol') {
+                    setWallets((prev) => ({ ...prev, solAddress: extracted.address }));
+                    setWalletStatusMsg({
+                      ok: true,
+                      text:
+                        lang === 'bn'
+                          ? `Solana (SOL / BC) অ্যাড্রেস শনাক্ত হয়েছে—নিচের Solana (BC) ঘরে বসানো হয়েছে। Save করুন।`
+                          : `Detected Solana (SOL) address — placed into the Solana (BC) field below. Click Save.`,
                     });
                     return;
                   }
@@ -1044,6 +1203,28 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                     });
                     return;
                   }
+                  if (extracted.family === 'btc') {
+                    setWallets((prev) => ({ ...prev, btcAddress: extracted.address }));
+                    setWalletStatusMsg({
+                      ok: true,
+                      text:
+                        lang === 'bn'
+                          ? `Bitcoin (BTC) অ্যাড্রেস শনাক্ত হয়েছে—নিচের Bitcoin Deposit ঘরে বসানো হয়েছে। Save করুন।`
+                          : `Detected Bitcoin (BTC) address — placed into the Bitcoin field below. Click Save.`,
+                    });
+                    return;
+                  }
+                  if (extracted.family === 'sol') {
+                    setWallets((prev) => ({ ...prev, solAddress: extracted.address }));
+                    setWalletStatusMsg({
+                      ok: true,
+                      text:
+                        lang === 'bn'
+                          ? `Solana (SOL / BC) অ্যাড্রেস শনাক্ত হয়েছে—নিচের Solana (BC) ঘরে বসানো হয়েছে। Save করুন।`
+                          : `Detected Solana (SOL) address — placed into the Solana (BC) field below. Click Save.`,
+                    });
+                    return;
+                  }
                   setWallets((prev) => ({
                     ...prev,
                     evmAddress: extracted.family === 'evm' ? extracted.address : e.target.value,
@@ -1052,6 +1233,76 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                 placeholder="0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
                 className="w-full bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
               />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                Bitcoin (BTC Mainnet) Deposit Address (bc1q... / 1... / 3...)
+              </label>
+              <input
+                type="text"
+                value={wallets.btcAddress}
+                onChange={(e) => {
+                  const extracted = extractWalletAddress(e.target.value);
+                  if (extracted.family === 'sol') {
+                    setWallets((prev) => ({ ...prev, solAddress: extracted.address }));
+                    setWalletStatusMsg({
+                      ok: true,
+                      text:
+                        lang === 'bn'
+                          ? `Solana (SOL / BC) অ্যাড্রেস শনাক্ত হয়েছে—নিচের Solana (BC) ঘরে বসানো হয়েছে। Save করুন।`
+                          : `Detected Solana (SOL) address — placed into the Solana (BC) field below. Click Save.`,
+                    });
+                    return;
+                  }
+                  setWallets((prev) => ({
+                    ...prev,
+                    btcAddress: extracted.family === 'btc' ? extracted.address : e.target.value,
+                  }));
+                }}
+                placeholder="bc1qg9wzn4ssc0m82w5466hfk27rl7r5k0aqux0p4z"
+                className="w-full bg-slate-900 border border-slate-800 focus:border-amber-500 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
+              />
+              <p className="text-[10px] text-amber-400/90 mt-1">
+                {lang === 'bn'
+                  ? 'নোট: শুধুমাত্র BTC পাঠান · ২টি কনফার্মেশনের পর জমা হবে · ০.০০০০১ BTC-এর নিচে ক্রেডিট হবে না।'
+                  : 'Send only BTC · Credited after 2 confirmations · Minimum deposit: 0.00001 BTC.'}
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                Solana (BC SPL Token) Deposit Address (SOL Case Sensitive)
+              </label>
+              <input
+                type="text"
+                value={wallets.solAddress}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const trimmed = raw.trim();
+                  const directSol = trimmed.match(/\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/);
+                  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
+                    setWallets((prev) => ({ ...prev, solAddress: trimmed }));
+                    return;
+                  }
+                  const extracted = extractWalletAddress(raw);
+                  if (extracted.family === 'evm') {
+                    setWallets((prev) => ({ ...prev, evmAddress: extracted.address }));
+                    return;
+                  }
+                  setWallets((prev) => ({
+                    ...prev,
+                    solAddress: directSol && !trimmed.startsWith('bc1') ? directSol[0] : raw,
+                  }));
+                }}
+                placeholder="BetRtv9KEPBUkp7MzqWrkV9g4Fi6Ub9EhoHhi5HXDzDJ"
+                className="w-full bg-slate-900 border border-slate-800 focus:border-fuchsia-500 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
+              />
+              <p className="text-[10px] text-fuchsia-300/90 mt-1">
+                {lang === 'bn'
+                  ? 'নোট: শুধুমাত্র BC পাঠান · ১০০ BC-এর নিচে ক্রেডিট হবে না · SOL অ্যাড্রেস Case Sensitive (বড়/ছোট হাতের অক্ষর অপরিবর্তিত রাখুন)।'
+                  : 'Send only BC to this deposit address. Transfers below 100 BC will not be credited. Please note that SOL addresses are case sensitive.'}
+              </p>
             </div>
 
             <div>
@@ -1114,19 +1365,35 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                 type="text"
                 value={balanceAddress}
                 onChange={(e) => {
-                  const extracted = extractWalletAddress(e.target.value);
-                  setBalanceAddress(extracted.family ? extracted.address : e.target.value);
-                  if (extracted.family === 'evm' && balanceNetwork.startsWith('tron')) {
+                  const raw = e.target.value;
+                  const extracted = extractWalletAddress(raw);
+                  const isRawSol = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw.trim());
+                  if (balanceNetwork.startsWith('sol') && isRawSol) {
+                    setBalanceAddress(raw.trim());
+                    return;
+                  }
+                  setBalanceAddress(extracted.family ? extracted.address : raw);
+                  if (extracted.family === 'evm' && (balanceNetwork.startsWith('tron') || balanceNetwork.startsWith('btc') || balanceNetwork.startsWith('sol'))) {
                     setBalanceNetwork('bsc-bep20');
                     setBalanceError(null);
                   } else if (extracted.family === 'tron' && !balanceNetwork.startsWith('tron')) {
                     setBalanceNetwork('tron-trc20');
+                    setBalanceError(null);
+                  } else if (extracted.family === 'btc' && !balanceNetwork.startsWith('btc')) {
+                    setBalanceNetwork('btc-bitcoin');
+                    setBalanceError(null);
+                  } else if (extracted.family === 'sol' && !balanceNetwork.startsWith('sol')) {
+                    setBalanceNetwork('sol-bc');
                     setBalanceError(null);
                   }
                 }}
                 placeholder={
                   (selectedBalanceNet?.family === 'tron' || balanceNetwork.startsWith('tron'))
                     ? wallets.tronAddress || 'TRON Address (T... 34 chars)'
+                    : (selectedBalanceNet?.family === 'btc' || balanceNetwork.startsWith('btc'))
+                    ? wallets.btcAddress || 'Bitcoin Address (bc1q... / 1... / 3...)'
+                    : (selectedBalanceNet?.family === 'sol' || balanceNetwork.startsWith('sol'))
+                    ? wallets.solAddress || 'BetRtv9KEPBUkp7MzqWrkV9g4Fi6Ub9EhoHhi5HXDzDJ'
                     : wallets.evmAddress || 'EVM Address (0x... 42 chars)'
                 }
                 className="bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
@@ -1137,14 +1404,24 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
               <span className="text-slate-500">
                 {(selectedBalanceNet?.family === 'tron' || balanceNetwork.startsWith('tron'))
                   ? (lang === 'bn' ? 'ফরম্যাট: "T" দিয়ে শুরু ৩৪ অক্ষর (Base58)' : 'Format: starts with "T", 34 Base58 chars')
+                  : (selectedBalanceNet?.family === 'btc' || balanceNetwork.startsWith('btc'))
+                  ? (lang === 'bn' ? 'ফরম্যাট: bc1q..., 1..., বা 3... (BTC)' : 'Format: bc1q..., 1..., or 3... (BTC)')
+                  : (selectedBalanceNet?.family === 'sol' || balanceNetwork.startsWith('sol'))
+                  ? (lang === 'bn' ? 'ফরম্যাট: Solana Base58 (৩২–৪৪ অক্ষর, Case Sensitive)' : 'Format: Solana Base58 (32–44 chars, case sensitive)')
                   : (lang === 'bn' ? 'ফরম্যাট: "0x" দিয়ে শুরু ৪২ অক্ষর' : 'Format: starts with "0x", 42 hex chars')}
               </span>
               <button
                 type="button"
                 onClick={() => {
                   const isTron = selectedBalanceNet?.family === 'tron' || balanceNetwork.startsWith('tron');
+                  const isBtc = selectedBalanceNet?.family === 'btc' || balanceNetwork.startsWith('btc');
+                  const isSol = selectedBalanceNet?.family === 'sol' || balanceNetwork.startsWith('sol');
                   const sampleAddr = isTron
                     ? 'TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G'
+                    : isBtc
+                    ? 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh'
+                    : isSol
+                    ? 'Ejxa27mKn73GeLhjQd7DbLQp7yDVdhpo5WirY5h4Pgsd'
                     : '0x8894E0a0c962CB723c1976a4421c95949bE2D4E3';
                   setBalanceAddress(sampleAddr);
                   setBalanceError(null);
@@ -1200,7 +1477,19 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
               </button>
             </div>
 
-            {!balanceNetwork.startsWith('tron') && (
+            {balanceNetwork.startsWith('btc') ? (
+              <div className="text-[11px] text-amber-200/90 bg-amber-950/30 border border-amber-500/30 rounded-lg px-3 py-1.5">
+                {lang === 'bn'
+                  ? 'Bitcoin (BTC) নিয়ম: ২টি নেটওয়ার্ক কনফার্মেশনের পর জমা হবে · ০.০০০০১ BTC-এর নিচে ট্রান্সফার ক্রেডিট হবে না (Mempool.space / Blockstream লাইভ)।'
+                  : 'Bitcoin rule: Credited after 2 network confirmations · Transfers below 0.00001 BTC will not be credited (Live Mempool.space / Blockstream).'}
+              </div>
+            ) : balanceNetwork.startsWith('sol') ? (
+              <div className="text-[11px] text-fuchsia-200/95 bg-fuchsia-950/30 border border-fuchsia-500/30 rounded-lg px-3 py-1.5">
+                {lang === 'bn'
+                  ? 'Solana (BC) নিয়ম: শুধুমাত্র BC পাঠান · ১০০ BC-এর নিচে ট্রান্সফার ক্রেডিট হবে না · SOL অ্যাড্রেস Case Sensitive (Solana Mainnet RPC লাইভ)।'
+                  : 'Solana (BC) rule: Send only BC · Transfers below 100 BC will not be credited · Please note that SOL addresses are case sensitive (Live Solana RPC).'}
+              </div>
+            ) : !balanceNetwork.startsWith('tron') && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 bg-slate-900/70 border border-slate-800 rounded-lg px-3 py-1.5">
                 <span>
                   {etherscanApiConfigured
@@ -1238,8 +1527,14 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                     type="button"
                     onClick={() => {
                       const isTron = selectedBalanceNet?.family === 'tron' || balanceNetwork.startsWith('tron');
+                      const isBtc = selectedBalanceNet?.family === 'btc' || balanceNetwork.startsWith('btc');
+                      const isSol = selectedBalanceNet?.family === 'sol' || balanceNetwork.startsWith('sol');
                       const sampleAddr = isTron
                         ? 'TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G'
+                        : isBtc
+                        ? 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh'
+                        : isSol
+                        ? 'Ejxa27mKn73GeLhjQd7DbLQp7yDVdhpo5WirY5h4Pgsd'
                         : '0x8894E0a0c962CB723c1976a4421c95949bE2D4E3';
                       setBalanceAddress(sampleAddr);
                       runBalanceLookup(balanceNetwork, sampleAddr);
@@ -1268,20 +1563,30 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                 </div>
                 <div className="grid grid-cols-2 gap-3 pt-1">
                   <div>
-                    <div className="text-[11px] text-slate-400">USDT Balance</div>
+                    <div className="text-[11px] text-slate-400">
+                      {balanceResult.tokenSymbol || 'USDT'} Balance
+                    </div>
                     <div className="text-lg font-black text-emerald-400 font-mono tabular-nums">
-                      {Number(balanceResult.usdtBalance).toLocaleString('en-US', { maximumFractionDigits: 6 })} USDT
+                      {Number(balanceResult.usdtBalance).toLocaleString('en-US', { maximumFractionDigits: 8 })}{' '}
+                      {balanceResult.tokenSymbol || 'USDT'}
                     </div>
                   </div>
                   <div className="border-l border-slate-800 pl-3">
-                    <div className="text-[11px] text-slate-400">Gas ({balanceResult.nativeSymbol})</div>
+                    <div className="text-[11px] text-slate-400">
+                      {balanceResult.tokenSymbol === 'BTC' ? 'Pending / Mempool' : `Gas (${balanceResult.nativeSymbol})`}
+                    </div>
                     <div className="text-lg font-bold text-slate-200 font-mono tabular-nums">
-                      {Number(balanceResult.nativeBalance).toLocaleString('en-US', { maximumFractionDigits: 6 })} {balanceResult.nativeSymbol}
+                      {Number(balanceResult.nativeBalance).toLocaleString('en-US', { maximumFractionDigits: 8 })}{' '}
+                      {balanceResult.nativeSymbol}
                     </div>
                   </div>
                 </div>
                 <div className="text-[11px] font-mono text-slate-500 truncate">
-                  Contract: {balanceResult.contractAddress}
+                  {balanceResult.tokenSymbol === 'BTC'
+                    ? balanceResult.contractAddress
+                    : balanceResult.tokenSymbol === 'BC'
+                    ? `SPL Mint: ${balanceResult.contractAddress}`
+                    : `Contract: ${balanceResult.contractAddress}`}
                 </div>
               </div>
             )}
@@ -1411,7 +1716,13 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                                   <ArrowUpRight className="w-3 h-3" />
                                 )}
                                 {tx.direction === 'in' ? '+' : '-'}
-                                {Number(tx.amountUsdt).toLocaleString('en-US', { maximumFractionDigits: 4 })} USDT
+                                {Number(tx.amountUsdt).toLocaleString('en-US', { maximumFractionDigits: 8 })}{' '}
+                                {transfersResult.tokenSymbol ||
+                                  (transfersResult.network.startsWith('btc')
+                                    ? 'BTC'
+                                    : transfersResult.network.startsWith('sol')
+                                    ? 'BC'
+                                    : 'USDT')}
                               </span>
                               {tx.timestampIso && (
                                 <span className="text-[10px] text-slate-500">
@@ -1492,7 +1803,13 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                 </label>
                 <select
                   value={invoiceNetwork}
-                  onChange={(e) => setInvoiceNetwork(e.target.value)}
+                  onChange={(e) => {
+                    const nextNet = e.target.value;
+                    setInvoiceNetwork(nextNet);
+                    if (nextNet.startsWith('sol') && invoiceAmount < 100 && invoiceAmount === 10) {
+                      setInvoiceAmount(100);
+                    }
+                  }}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-semibold focus:outline-none focus:border-indigo-500"
                 >
                   {networks.map((n) => (
@@ -1505,20 +1822,34 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
 
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  {lang === 'bn' ? 'পরিমাণ (USDT)' : 'Amount (USDT)'}
+                  {lang === 'bn'
+                    ? `পরিমাণ (${selectedInvoiceNet?.tokenSymbol || 'USDT'})`
+                    : `Amount (${selectedInvoiceNet?.tokenSymbol || 'USDT'})`}
                 </label>
                 <input
                   type="number"
-                  min="0.01"
-                  step="0.01"
+                  min={invoiceNetwork.startsWith('btc') ? '0.00001' : '0.01'}
+                  step={invoiceNetwork.startsWith('btc') ? '0.00001' : invoiceNetwork.startsWith('sol') ? '1' : '0.01'}
                   value={invoiceAmount}
                   onChange={(e) => setInvoiceAmount(Number(e.target.value))}
                   className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white font-mono tabular-nums focus:outline-none"
                   required
                 />
-                <div className="text-[11px] font-mono text-slate-500 mt-1 tabular-nums">
-                  ≈ ৳{(invoiceAmount * bdtPerUsdt).toLocaleString('en-US', { maximumFractionDigits: 2 })} BDT
-                </div>
+                {invoiceNetwork.startsWith('btc') ? (
+                  <div className="text-[11px] font-mono text-amber-400/90 mt-1">
+                    {lang === 'bn' ? 'সর্বনিম্ন ডিপোজিট: 0.00001 BTC (২ কনফার্মেশন)' : 'Min deposit: 0.00001 BTC (2 confirmations)'}
+                  </div>
+                ) : invoiceNetwork.startsWith('sol') ? (
+                  <div className="text-[11px] font-mono text-fuchsia-300/90 mt-1">
+                    {lang === 'bn'
+                      ? 'সর্বনিম্ন ডিপোজিট: 100 BC · SOL অ্যাড্রেস Case Sensitive'
+                      : 'Min deposit: 100 BC · SOL addresses are case sensitive'}
+                  </div>
+                ) : (
+                  <div className="text-[11px] font-mono text-slate-500 mt-1 tabular-nums">
+                    ≈ ৳{(invoiceAmount * bdtPerUsdt).toLocaleString('en-US', { maximumFractionDigits: 2 })} BDT
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1530,19 +1861,36 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                 type="text"
                 value={invoiceRecipient}
                 onChange={(e) => {
-                  const extracted = extractWalletAddress(e.target.value);
-                  setInvoiceRecipient(extracted.family ? extracted.address : e.target.value);
-                  if (extracted.family === 'evm' && invoiceNetwork.startsWith('tron')) {
+                  const raw = e.target.value;
+                  const extracted = extractWalletAddress(raw);
+                  const isRawSol = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw.trim());
+                  if (invoiceNetwork.startsWith('sol') && isRawSol) {
+                    setInvoiceRecipient(raw.trim());
+                    return;
+                  }
+                  setInvoiceRecipient(extracted.family ? extracted.address : raw);
+                  if (extracted.family === 'evm' && (invoiceNetwork.startsWith('tron') || invoiceNetwork.startsWith('btc') || invoiceNetwork.startsWith('sol'))) {
                     setInvoiceNetwork('bsc-bep20');
                     setInvoiceError(null);
                   } else if (extracted.family === 'tron' && !invoiceNetwork.startsWith('tron')) {
                     setInvoiceNetwork('tron-trc20');
+                    setInvoiceError(null);
+                  } else if (extracted.family === 'btc' && !invoiceNetwork.startsWith('btc')) {
+                    setInvoiceNetwork('btc-bitcoin');
+                    setInvoiceError(null);
+                  } else if (extracted.family === 'sol' && !invoiceNetwork.startsWith('sol')) {
+                    setInvoiceNetwork('sol-bc');
+                    if (invoiceAmount < 100 && invoiceAmount === 10) setInvoiceAmount(100);
                     setInvoiceError(null);
                   }
                 }}
                 placeholder={
                   (selectedInvoiceNet?.family === 'tron' || invoiceNetwork.startsWith('tron'))
                     ? wallets.tronAddress || 'T... (TRC-20 Wallet Address)'
+                    : (selectedInvoiceNet?.family === 'btc' || invoiceNetwork.startsWith('btc'))
+                    ? wallets.btcAddress || 'bc1q... (Bitcoin Deposit Address)'
+                    : (selectedInvoiceNet?.family === 'sol' || invoiceNetwork.startsWith('sol'))
+                    ? wallets.solAddress || 'BetRtv9KEPBUkp7MzqWrkV9g4Fi6Ub9EhoHhi5HXDzDJ'
                     : wallets.evmAddress || '0x... (EVM Wallet Address)'
                 }
                 className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
@@ -1609,7 +1957,9 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
               <span>
                 {creatingInvoice
                   ? (lang === 'bn' ? 'ইনভয়েস তৈরি হচ্ছে...' : 'Creating Invoice...')
-                  : (lang === 'bn' ? 'USDT পেমেন্ট ইনভয়েস তৈরি করুন' : 'Create USDT Invoice')}
+                  : (lang === 'bn'
+                      ? `${selectedInvoiceNet?.tokenSymbol || 'USDT'} পেমেন্ট ইনভয়েস তৈরি করুন`
+                      : `Create ${selectedInvoiceNet?.tokenSymbol || 'USDT'} Invoice`)}
               </span>
             </button>
           </form>
@@ -1653,7 +2003,7 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                       {lang === 'bn' ? 'পাঠাতে হবে (সঠিক পরিমাণ):' : 'Exact Amount to Send:'}
                     </div>
                     <div className="text-lg font-black text-emerald-400 font-mono tabular-nums">
-                      {activeInvoice.amountUsdt} USDT
+                      {activeInvoice.amountUsdt} {activeInvoice.tokenSymbol || 'USDT'}
                     </div>
                   </div>
 
@@ -1675,9 +2025,28 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                     </div>
                   </div>
 
-                  <div className="text-[10px] font-mono text-slate-500 truncate">
-                    Contract: {activeInvoice.contractAddress}
-                  </div>
+                  {activeInvoice.network.startsWith('btc') ? (
+                    <div className="text-[11px] text-amber-300/95 bg-amber-950/30 border border-amber-500/30 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                      {lang === 'bn'
+                        ? 'এই অ্যাড্রেসে শুধুমাত্র BTC পাঠান। ২টি নেটওয়ার্ক কনফার্মেশনের পর কয়েন জমা হবে। 0.00001 BTC-এর কম ট্রান্সফার ক্রেডিট হবে না।'
+                        : 'Send only BTC to this address. Coins will be deposited after 2 network confirmations. Transfers below 0.00001 BTC will not be credited.'}
+                    </div>
+                  ) : activeInvoice.network.startsWith('sol') ? (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-fuchsia-200/95 bg-fuchsia-950/30 border border-fuchsia-500/30 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                        {lang === 'bn'
+                          ? 'এই ডিপোজিট অ্যাড্রেসে শুধুমাত্র BC পাঠান। 100 BC-এর কম ট্রান্সফার ক্রেডিট হবে না। অনুগ্রহ করে মনে রাখবেন, SOL অ্যাড্রেস Case Sensitive।'
+                          : 'Send only BC to this deposit address. Transfers below 100 BC will not be credited. Please note that SOL addresses are case sensitive.'}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 truncate">
+                        SPL Mint: {activeInvoice.contractAddress}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-[10px] font-mono text-slate-500 truncate">
+                      Contract: {activeInvoice.contractAddress}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -1689,12 +2058,12 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
           <div className="border-b border-slate-800 pb-3">
             <h3 className="text-base font-bold text-white flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
-              {lang === 'bn' ? '৪. রিয়েল অন-চেইন USDT ট্রানজ্যাকশন ভেরিফায়ার' : '4. Real On-Chain USDT TxHash Verifier'}
+              {lang === 'bn' ? '৪. রিয়েল অন-চেইন USDT / BTC / BC ট্রানজ্যাকশন ভেরিফায়ার' : '4. Real On-Chain USDT / BTC / BC TxHash Verifier'}
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
               {lang === 'bn'
-                ? 'ওয়ালেট থেকে পেমেন্ট পাঠানোর পর আসল TxHash পেস্ট করুন; সার্ভার সরাসরি ব্লকচেইন নোড থেকে USDT ট্রান্সফার যাচাই করবে।'
-                : 'Paste any real blockchain TxHash to verify actual on-chain USDT Transfer events, recipient, amount, and confirmations.'}
+                ? 'ওয়ালেট থেকে পেমেন্ট পাঠানোর পর আসল TxHash / TxID / Solana Signature পেস্ট করুন; সার্ভার সরাসরি ব্লকচেইন নোড থেকে USDT, BTC বা Solana BC (≥ 100 BC) যাচাই করবে।'
+                : 'Paste any real blockchain TxHash/TxID/Signature to verify actual on-chain USDT, BTC, or Solana BC transfers, recipient, amount, and network confirmations.'}
             </p>
           </div>
 
@@ -1725,7 +2094,7 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                   type="text"
                   value={verifyInvoiceId}
                   onChange={(e) => setVerifyInvoiceId(e.target.value)}
-                  placeholder="inv_usdt_..."
+                  placeholder="inv_usdt_... / inv_btc_... / inv_bc_..."
                   className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
                 />
               </div>
@@ -1733,7 +2102,7 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
 
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1">
-                {lang === 'bn' ? 'ট্রানজ্যাকশন হ্যাশ (TxHash / TxID)' : 'Blockchain Transaction Hash (TxHash)'}
+                {lang === 'bn' ? 'ট্রানজ্যাকশন হ্যাশ / সিগনেচার (TxHash / TxID / Sol Sig)' : 'Transaction Hash / Signature (TxHash / TxID / Sol Sig)'}
               </label>
               <input
                 type="text"
@@ -1742,43 +2111,68 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                   const raw = e.target.value;
                   const trimmed = raw.trim();
                   const txMatch = trimmed.match(/\b(?:0x)?[0-9a-fA-F]{64}\b/);
-                  const cleanHash = txMatch ? txMatch[0] : raw;
-                  setVerifyTxHash(txMatch ? cleanHash : raw);
+                  const solSigMatch = !txMatch ? trimmed.match(/\b[1-9A-HJ-NP-Za-km-z]{64,96}\b/) : null;
+                  const cleanHash = txMatch ? txMatch[0] : solSigMatch ? solSigMatch[0] : raw;
+                  setVerifyTxHash(txMatch || solSigMatch ? cleanHash : raw);
                   setVerifyError(null);
 
                   const lower = trimmed.toLowerCase();
-                  if (lower.includes('bscscan.com')) setVerifyNetwork('bsc-bep20');
+                  if (lower.includes('solscan.io') || lower.includes('explorer.solana.com') || lower.includes('solana.fm')) setVerifyNetwork('sol-bc');
+                  else if (lower.includes('mempool.space') || lower.includes('blockstream.info')) setVerifyNetwork('btc-bitcoin');
+                  else if (lower.includes('bscscan.com')) setVerifyNetwork('bsc-bep20');
                   else if (lower.includes('tronscan.org')) setVerifyNetwork('tron-trc20');
                   else if (lower.includes('etherscan.io') && lower.includes('sepolia')) setVerifyNetwork('eth-sepolia');
                   else if (lower.includes('etherscan.io')) setVerifyNetwork('eth-erc20');
                   else if (lower.includes('polygonscan.com')) setVerifyNetwork('polygon-pos');
                   else if (lower.includes('arbiscan.io')) setVerifyNetwork('arbitrum-one');
-                  else if (txMatch && !verifyInvoiceId.trim()) {
-                    if (cleanHash.startsWith('0x') && verifyNetwork.startsWith('tron')) {
+                  else if (solSigMatch && !verifyInvoiceId.trim()) {
+                    setVerifyNetwork('sol-bc');
+                  } else if (txMatch && !verifyInvoiceId.trim()) {
+                    if (cleanHash.startsWith('0x') && (verifyNetwork.startsWith('tron') || verifyNetwork.startsWith('btc') || verifyNetwork.startsWith('sol'))) {
                       setVerifyNetwork('bsc-bep20');
-                    } else if (!cleanHash.startsWith('0x') && !verifyNetwork.startsWith('tron')) {
+                    } else if (!cleanHash.startsWith('0x') && !verifyNetwork.startsWith('tron') && !verifyNetwork.startsWith('btc') && !verifyNetwork.startsWith('sol')) {
                       setVerifyNetwork('tron-trc20');
                     }
                   }
                 }}
-                placeholder="0x... (৬৬ অক্ষর) অথবা ৬৪ ক্যারেক্টার TRON TxID"
+                placeholder="0x... / ৬৪-অক্ষর TRON-BTC TxID / Solana Base58 Signature"
                 className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2.5 text-xs text-white font-mono focus:outline-none"
                 required
               />
+              {verifyNetwork.startsWith('btc') && (
+                <div className="text-[11px] text-amber-300/90 mt-1.5 font-mono">
+                  {lang === 'bn'
+                    ? 'BTC নিয়ম: কমপক্ষে ২টি কনফার্মেশন ও ≥ 0.00001 BTC ডিপোজিট থাকতে হবে।'
+                    : 'BTC Rules: Minimum 2 network confirmations & transfers ≥ 0.00001 BTC.'}
+                </div>
+              )}
+              {verifyNetwork.startsWith('sol') && (
+                <div className="text-[11px] text-fuchsia-300/90 mt-1.5 font-mono">
+                  {lang === 'bn'
+                    ? 'BC নিয়ম: শুধুমাত্র BC · ≥ 100 BC ডিপোজিট থাকতে হবে · SOL অ্যাড্রেস Case Sensitive।'
+                    : 'BC Rules: Send only BC · Transfers below 100 BC will not be credited · SOL addresses are case sensitive.'}
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2 text-[11px] mt-1.5">
                 <span className="text-slate-500">
                   {lang === 'bn'
-                    ? 'পেমেন্ট পাঠানোর পর TxHash/TxID বা Explorer লিংক পেস্ট করুন (ওয়ালেট অ্যাড্রেস নয়)'
-                    : 'Paste a 64-hex TxHash or Explorer tx URL (not a wallet address)'}
+                    ? 'পেমেন্ট পাঠানোর পর TxHash/Signature বা Explorer লিংক পেস্ট করুন (ওয়ালেট অ্যাড্রেস নয়)'
+                    : 'Paste a TxHash/Signature or Explorer tx URL (not a wallet address)'}
                 </span>
                 <button
                   type="button"
                   onClick={() => {
                     const isTron = verifyNetwork.startsWith('tron');
-                    const sampleHash = isTron
+                    const isBtc = verifyNetwork.startsWith('btc');
+                    const isSol = verifyNetwork.startsWith('sol');
+                    const sampleHash = isBtc
+                      ? 'efa696414b91d1dfaf19c4c5ee308aff43172080dbab61ad4493fafb7af3d94b'
+                      : isSol
+                      ? '3qCtJyzPJnDsuzoJqf3r2xVE1AqxNYo9gpcqJ9Adj7CRFgEhGhVB3FS6iELkuk9MVoMu532NSG1cZqcgc27HiYkD'
+                      : isTron
                       ? '8b3b65e0be06d5199f0bb92a9de89c2d634f73843f6fa6c7beeac63b75aa8cd4'
                       : '0xcb929f8556725123c38efa4529df3a2ae79a63341d45fe610bdfa9cf584e69d1';
-                    const targetNet = isTron ? 'tron-trc20' : 'bsc-bep20';
+                    const targetNet = isBtc ? 'btc-bitcoin' : isSol ? 'sol-bc' : isTron ? 'tron-trc20' : 'bsc-bep20';
                     setVerifyNetwork(targetNet);
                     setVerifyTxHash(sampleHash);
                     setVerifyInvoiceId('');
@@ -1799,15 +2193,32 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
               {(() => {
                 const trimmed = verifyTxHash.trim();
                 const isTx64 = /^(?:0x)?[0-9a-fA-F]{64}$/.test(trimmed);
-                if (isTx64 || !trimmed) return null;
+                const isSolSig = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(trimmed);
+                if (isTx64 || isSolSig || !trimmed) return null;
                 const detected = extractWalletAddress(trimmed);
                 if (!detected.family) return null;
+                const famLabelBn =
+                  detected.family === 'evm'
+                    ? 'EVM (42 অক্ষর)'
+                    : detected.family === 'btc'
+                    ? 'Bitcoin (BTC)'
+                    : detected.family === 'sol'
+                    ? 'Solana (Case Sensitive)'
+                    : 'TRON (34 অক্ষর)';
+                const famLabelEn =
+                  detected.family === 'evm'
+                    ? '42-char EVM'
+                    : detected.family === 'btc'
+                    ? 'Bitcoin (BTC)'
+                    : detected.family === 'sol'
+                    ? 'Solana (SOL)'
+                    : '34-char TRON';
                 return (
                   <div className="mt-2 text-xs text-amber-200 bg-amber-950/40 border border-amber-500/40 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <span>
                       {lang === 'bn'
-                        ? `এটি একটি ${detected.family === 'evm' ? 'EVM (42 অক্ষর)' : 'TRON (34 অক্ষর)'} ওয়ালেট অ্যাড্রেস—TxHash নয়। এই ওয়ালেটের TxHash বের করতে ক্লিক করুন:`
-                        : `Detected a ${detected.family === 'evm' ? '42-char EVM' : '34-char TRON'} wallet address, not a 64-char TxHash.`}
+                        ? `এটি একটি ${famLabelBn} ওয়ালেট অ্যাড্রেস—TxHash নয়। এই ওয়ালেটের TxHash বের করতে ক্লিক করুন:`
+                        : `Detected a ${famLabelEn} wallet address, not a TxHash/Signature.`}
                     </span>
                     <button
                       type="button"
@@ -1847,7 +2258,9 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                     {lang === 'bn' ? 'নতুন Key তৈরি ও সংযুক্ত করুন' : 'Reconnect Session Key'}
                   </button>
                 ) : (() => {
-                  const detected = extractWalletAddress(verifyTxHash.trim());
+                  const trimmedVerify = verifyTxHash.trim();
+                  const isSolSig = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(trimmedVerify);
+                  const detected = isSolSig ? { address: trimmedVerify, family: null } : extractWalletAddress(trimmedVerify);
                   if (detected.family && verifyError.toLowerCase().includes('wallet address')) {
                     return (
                       <button
@@ -1864,10 +2277,16 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                       type="button"
                       onClick={() => {
                         const isTron = verifyNetwork.startsWith('tron');
-                        const sampleHash = isTron
+                        const isBtc = verifyNetwork.startsWith('btc');
+                        const isSol = verifyNetwork.startsWith('sol');
+                        const sampleHash = isBtc
+                          ? 'efa696414b91d1dfaf19c4c5ee308aff43172080dbab61ad4493fafb7af3d94b'
+                          : isSol
+                          ? '3qCtJyzPJnDsuzoJqf3r2xVE1AqxNYo9gpcqJ9Adj7CRFgEhGhVB3FS6iELkuk9MVoMu532NSG1cZqcgc27HiYkD'
+                          : isTron
                           ? '8b3b65e0be06d5199f0bb92a9de89c2d634f73843f6fa6c7beeac63b75aa8cd4'
                           : '0xcb929f8556725123c38efa4529df3a2ae79a63341d45fe610bdfa9cf584e69d1';
-                        const targetNet = isTron ? 'tron-trc20' : 'bsc-bep20';
+                        const targetNet = isBtc ? 'btc-bitcoin' : isSol ? 'sol-bc' : isTron ? 'tron-trc20' : 'bsc-bep20';
                         setVerifyNetwork(targetNet);
                         setVerifyTxHash(sampleHash);
                         setVerifyInvoiceId('');
@@ -1897,7 +2316,9 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
               <span>
                 {verifyingTx
                   ? (lang === 'bn' ? 'ব্লকচেইন যাচাই চলছে...' : 'Verifying On-Chain...')
-                  : (lang === 'bn' ? 'ব্লকচেইনে USDT পেমেন্ট যাচাই করুন' : 'Verify USDT Transaction On-Chain')}
+                  : (lang === 'bn'
+                      ? `ব্লকচেইনে ${verifyNetwork.startsWith('btc') ? 'BTC' : verifyNetwork.startsWith('sol') ? 'BC' : 'USDT'} পেমেন্ট যাচাই করুন`
+                      : `Verify ${verifyNetwork.startsWith('btc') ? 'BTC' : verifyNetwork.startsWith('sol') ? 'BC' : 'USDT'} Transaction On-Chain`)}
               </span>
             </button>
           </form>
@@ -1910,16 +2331,20 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                   : 'bg-amber-950/25 border-amber-500/40'
               }`}
             >
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 font-bold">
                   {verificationResult.verified ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                   ) : (
-                    <AlertTriangle className="w-4 h-4 text-amber-400" />
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
                   )}
                   <span className="text-white">
                     {verificationResult.verified
-                      ? (lang === 'bn' ? 'অন-চেইন USDT নিশ্চিত হয়েছে!' : 'On-Chain USDT Verified!')
+                      ? (lang === 'bn'
+                          ? `অন-চেইন ${verificationResult.tokenSymbol || 'USDT'} নিশ্চিত হয়েছে!`
+                          : `On-Chain ${verificationResult.tokenSymbol || 'USDT'} Verified!`)
+                      : verificationResult.pendingMempool
+                      ? (lang === 'bn' ? 'মেমপুলে পেন্ডিং (PENDING MEMPOOL)' : 'PENDING IN MEMPOOL')
                       : verificationResult.status.toUpperCase()}
                   </span>
                 </div>
@@ -1927,7 +2352,7 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                   href={verificationResult.explorerUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="text-indigo-400 hover:text-indigo-300 inline-flex items-center gap-1 font-mono text-[11px]"
+                  className="text-indigo-400 hover:text-indigo-300 inline-flex items-center gap-1 font-mono text-[11px] whitespace-nowrap shrink-0"
                 >
                   <span>Explorer</span>
                   <ExternalLink className="w-3 h-3" />
@@ -1936,18 +2361,36 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
 
               <p className="text-slate-300 leading-relaxed">{verificationResult.message}</p>
 
-              {typeof verificationResult.amountUsdt === 'number' && (
+              {verificationResult.explorerServiceNote && (
+                <div className="bg-slate-950/90 border border-slate-800 rounded-lg px-3 py-2 text-[11px] text-slate-300 leading-relaxed">
+                  {verificationResult.explorerServiceNote}
+                </div>
+              )}
+
+              {(typeof verificationResult.amountUsdt === 'number' || verificationResult.pendingMempool) && (
                 <div className="grid grid-cols-2 gap-2.5 bg-slate-950 border border-slate-800 rounded-lg p-3 font-mono text-[11px]">
-                  <div>
-                    <span className="text-slate-500 block">Verified Amount</span>
-                    <span className="text-emerald-400 font-bold text-sm tabular-nums">
-                      {verificationResult.amountUsdt} USDT
-                    </span>
-                  </div>
+                  {typeof verificationResult.amountUsdt === 'number' ? (
+                    <div>
+                      <span className="text-slate-500 block">Verified Amount</span>
+                      <span className="text-emerald-400 font-bold text-sm tabular-nums">
+                        {verificationResult.amountUsdt} {verificationResult.tokenSymbol || 'USDT'}
+                      </span>
+                    </div>
+                  ) : (
+                    <div>
+                      <span className="text-slate-500 block">Mempool Nonce / Gas</span>
+                      <span className="text-amber-300 font-bold text-xs tabular-nums">
+                        {verificationResult.nonce !== undefined ? `Nonce #${verificationResult.nonce}` : 'Pending'}
+                        {verificationResult.gasPriceGwei !== undefined ? ` · ${verificationResult.gasPriceGwei} Gwei` : ''}
+                      </span>
+                    </div>
+                  )}
                   <div>
                     <span className="text-slate-500 block">Confirmations / Block</span>
                     <span className="text-slate-200 tabular-nums">
-                      {verificationResult.confirmations ?? 1} confs · #{verificationResult.blockNumber ?? '—'}
+                      {verificationResult.confirmations ?? 0}
+                      {verificationResult.minConfirmations ? `/${verificationResult.minConfirmations}` : ''} confs · #
+                      {verificationResult.blockNumber ?? 'Pending'}
                     </span>
                   </div>
                   {verificationResult.fromAddress && (
@@ -1965,6 +2408,36 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                 </div>
               )}
 
+              {!verificationResult.verified && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={verifyingTx}
+                    onClick={() =>
+                      runVerifyTransaction({
+                        network: verificationResult.network || verifyNetwork,
+                        txHash: verificationResult.txHash || verifyTxHash,
+                        invoiceId: verifyInvoiceId,
+                        recipient: verifyRecipientOverride,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-[11px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${verifyingTx ? 'animate-spin' : ''}`} />
+                    <span>{lang === 'bn' ? 'পুনরায় স্ট্যাটাস চেক করুন' : 'Re-check Tx Status'}</span>
+                  </button>
+                  <a
+                    href="https://info.etherscan.com/why-is-my-transaction-pending/"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-slate-400 hover:text-slate-200 underline underline-offset-2 inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <span>{lang === 'bn' ? 'Pending Tx গাইড (Knowledge Base)' : 'Pending Tx Knowledge Base'}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
+
               {verificationResult.verified && (
                 <button
                   type="button"
@@ -1972,10 +2445,10 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                     onDispatchReceiptModal({
                       recipientEmail: invoiceEmail || 'customer@example.com',
                       customerName: verificationResult.fromAddress
-                        ? `USDT Payer (${verificationResult.fromAddress.slice(0, 8)}...)`
-                        : 'USDT Payer',
+                        ? `${verificationResult.tokenSymbol || 'USDT'} Payer (${verificationResult.fromAddress.slice(0, 8)}...)`
+                        : `${verificationResult.tokenSymbol || 'USDT'} Payer`,
                       amount: Math.round((verificationResult.amountUsdt || 0) * 100),
-                      currency: 'USDT',
+                      currency: verificationResult.tokenSymbol || 'USDT',
                       paymentIntentId: verificationResult.txHash,
                       description: `Verified On-Chain ${verificationResult.networkName} Payment`,
                       paymentMethod: `${verificationResult.networkName} (On-Chain)`,
@@ -1993,6 +2466,52 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
               )}
             </div>
           )}
+
+          {/* Read-Only Block Explorer Scope & Security Notice */}
+          <div className="bg-slate-950/75 border border-slate-800 rounded-xl p-4 space-y-2.5 text-[11px] text-slate-400">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+              <span className="font-semibold text-slate-200">
+                {lang === 'bn'
+                  ? 'রিড-অনলি ব্লক এক্সপ্লোরার ও নিরাপত্তা নির্দেশিকা'
+                  : 'Read-Only Block Explorer & Security Notice'}
+              </span>
+              <a
+                href="https://info.etherscan.com/"
+                target="_blank"
+                rel="noreferrer"
+                className="text-indigo-400 hover:text-indigo-300 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <span>{lang === 'bn' ? 'Knowledge Base' : 'Knowledge Base'}</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+            <ul className="space-y-1.5 leading-relaxed">
+              <li>
+                <span className="text-slate-200 font-semibold">
+                  {lang === 'bn' ? 'পেন্ডিং ট্রানজ্যাকশন: ' : 'Pending Transactions: '}
+                </span>
+                {lang === 'bn'
+                  ? 'ব্লক এক্সপ্লোরার কোনো লেনদেন প্রসেস, দ্রুত (expedite), বাতিল (cancel) বা রিপ্লেস করতে পারে না। আটকে থাকা EVM লেনদেনের জন্য আপনার ওয়ালেটের Speed Up / Cancel (একই Nonce ও বেশি Gas) ব্যবহার করুন।'
+                  : 'Block explorers do not process transactions and cannot expedite, cancel, or replace them. Use Speed Up / Cancel (same nonce with higher gas) inside your sender wallet.'}
+              </li>
+              <li>
+                <span className="text-slate-200 font-semibold">
+                  {lang === 'bn' ? 'স্বতন্ত্র এক্সপ্লোরার ও প্ল্যাটফর্ম সাপোর্ট: ' : 'Independent Explorer & Platform Support: '}
+                </span>
+                {lang === 'bn'
+                  ? 'Etherscan ও অন্যান্য এক্সপ্লোরার স্বতন্ত্র রিড-অনলি সেবা; এক্সচেঞ্জ উইথড্রয়াল, ওয়ালেট বা টোকেন কনট্র্যাক্ট সমস্যার জন্য সরাসরি সংশ্লিষ্ট ওয়ালেট, এক্সচেঞ্জ বা প্রজেক্ট মালিকের সাথে যোগাযোগ করুন।'
+                  : 'Etherscan and on-chain explorers are independent read-only services unrelated to third-party platforms. Contact your wallet provider, exchange, or project/contract owner for platform-specific issues.'}
+              </li>
+              <li>
+                <span className="text-amber-300 font-semibold">
+                  {lang === 'bn' ? 'নিরাপত্তা সতর্কতা: ' : 'Security Reminder: '}
+                </span>
+                {lang === 'bn'
+                  ? 'কখনোই প্রাইভেট কী (Private Key), সিড ফ্রেজ বা পাসওয়ার্ড শেয়ার বা ইনপুট করবেন না—এই টুল শুধুমাত্র পাবলিক অ্যাড্রেস ও TxHash যাচাই করে।'
+                  : 'Never share or enter private keys, recovery phrases, or passwords. Only public addresses and transaction hashes are queried.'}
+              </li>
+            </ul>
+          </div>
         </section>
       </div>
 
@@ -2086,7 +2605,7 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
                       </td>
                       <td className="py-2.5 px-3 text-slate-300">{inv.networkName}</td>
                       <td className="py-2.5 px-3 text-right text-emerald-400 font-bold tabular-nums">
-                        {inv.amountUsdt} USDT
+                        {inv.amountUsdt} {inv.tokenSymbol || 'USDT'}
                       </td>
                       <td className="py-2.5 px-3">
                         <span
@@ -2126,6 +2645,8 @@ console.log("Verified:", data.verification.verified, data.verification.amountUsd
           )}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 };

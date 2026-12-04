@@ -7,6 +7,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createUsdtGatewayRouter } from './server-usdt.ts';
+import { createBdtDepositRouter } from './server-bdt.ts';
+import { createBcTokenRouter } from './server-bc-token.ts';
 import { createTrafficConnectorRouter, notifyTrafficCaptured } from './server-traffic.ts';
 
 dotenv.config();
@@ -2681,37 +2683,99 @@ self.addEventListener('activate', (e) => {
 // -----------------------------------------------------------------------------
 // Custom Payment Gateway API & Real On-Chain USDT Router
 // -----------------------------------------------------------------------------
-app.use(
-  '/api',
-  createUsdtGatewayRouter({
-    onVerifiedUsdtPayment: (payment) => {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const record: StoredPaymentIntentItem = {
-        id: payment.invoiceId,
-        amount: payment.amountUsdt,
-        amountRaw: Math.round(payment.amountUsdt * 100),
-        currency: 'USDT',
-        status: 'succeeded',
-        isSuccess: true,
-        isFailed: false,
-        created: nowSec,
-        createdAt: new Date().toISOString(),
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-        dateFormatted: new Date().toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }),
-        customerEmail: payment.customerEmail || 'crypto-payer@onchain.usdt',
-        customerName: payment.fromAddress ? `${payment.fromAddress.slice(0, 8)}...` : 'On-Chain USDT Sender',
-        paymentMethodType: `usdt_${payment.network}`,
-        cardBrand: payment.network,
-        cardLast4: payment.txHash.slice(-4),
-        description: `${payment.description} (Tx: ${payment.txHash.slice(0, 12)}...)`,
-        receiptUrl: payment.explorerUrl,
-        livemode: !payment.network.includes('testnet') && !payment.network.includes('sepolia'),
-      };
-      sessionPaymentIntents.unshift(record);
-      if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
-    },
-  })
-);
+const usdtGatewayRouter = createUsdtGatewayRouter({
+  onVerifiedUsdtPayment: (payment) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const record: StoredPaymentIntentItem = {
+      id: payment.invoiceId,
+      amount: payment.amountUsdt,
+      amountRaw: Math.round(payment.amountUsdt * 100),
+      currency: payment.tokenSymbol || 'USDT',
+      status: 'succeeded',
+      isSuccess: true,
+      isFailed: false,
+      created: nowSec,
+      createdAt: new Date().toISOString(),
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      dateFormatted: new Date().toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }),
+      customerEmail: payment.customerEmail || 'crypto-payer@onchain.usdt',
+      customerName: payment.fromAddress ? `${payment.fromAddress.slice(0, 8)}...` : `On-Chain ${payment.tokenSymbol || 'USDT'} Sender`,
+      paymentMethodType: `${(payment.tokenSymbol || 'USDT').toLowerCase()}_${payment.network}`,
+      cardBrand: payment.network,
+      cardLast4: payment.txHash.slice(-4),
+      description: `${payment.description} (Tx: ${payment.txHash.slice(0, 12)}...)`,
+      receiptUrl: payment.explorerUrl,
+      livemode: !payment.network.includes('testnet') && !payment.network.includes('sepolia'),
+    };
+    sessionPaymentIntents.unshift(record);
+    if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
+  },
+});
+
+app.use('/api', usdtGatewayRouter);
+app.use(usdtGatewayRouter);
+
+const bdtDepositRouter = createBdtDepositRouter({
+  onVerifiedBdtDeposit: (deposit) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const record: StoredPaymentIntentItem = {
+      id: deposit.depositId,
+      amount: deposit.totalCreditBdt,
+      amountRaw: Math.round(deposit.totalCreditBdt * 100),
+      currency: 'BDT',
+      status: 'succeeded',
+      isSuccess: true,
+      isFailed: false,
+      created: nowSec,
+      createdAt: new Date().toISOString(),
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      dateFormatted: new Date().toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }),
+      customerEmail: deposit.customerEmail || 'customer@bdt.deposit',
+      customerName: `${deposit.method} (${deposit.senderNumber})`,
+      paymentMethodType: `bdt_${deposit.method.toLowerCase()}`,
+      cardBrand: deposit.method,
+      cardLast4: deposit.trxId.slice(-4),
+      description: `${deposit.method} Deposit Order ${deposit.orderId} · BDT ${deposit.amountBdt.toFixed(2)} + Extra BDT ${deposit.extraBonusBdt.toFixed(2)} (Trx: ${deposit.trxId})`,
+      livemode: true,
+    };
+    sessionPaymentIntents.unshift(record);
+    if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
+  },
+});
+
+app.use('/api', bdtDepositRouter);
+app.use(bdtDepositRouter);
+
+const bcTokenRouter = createBcTokenRouter({
+  onClaimedBcd: (claim) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const record: StoredPaymentIntentItem = {
+      id: claim.claimId,
+      amount: claim.amountBcd,
+      amountRaw: Math.round(claim.amountBcd * 100),
+      currency: 'BCD',
+      status: 'succeeded',
+      isSuccess: true,
+      isFailed: false,
+      created: nowSec,
+      createdAt: new Date().toISOString(),
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      dateFormatted: new Date().toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }),
+      customerEmail: claim.customerEmail || 'customer@bc.token',
+      customerName: 'BC Token Staker',
+      paymentMethodType: 'bc_staking_bcd',
+      cardBrand: 'BCD',
+      cardLast4: claim.claimId.slice(-4),
+      description: `BCD Staking Reward Claimed (${claim.amountBcd} BCD · ${claim.stakedBcRemaining} $BC kept staked)`,
+      livemode: true,
+    };
+    sessionPaymentIntents.unshift(record);
+    if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
+  },
+});
+
+app.use('/api', bcTokenRouter);
+app.use(bcTokenRouter);
 
 // -----------------------------------------------------------------------------
 // Akto Traffic Connector & API Inventory Discovery Router
@@ -2802,7 +2866,7 @@ app.get('/api/client-errors', (_req: Request, res: Response) => {
 // -----------------------------------------------------------------------------
 // 404 Route Not Found for Unrecognized /api/* Endpoints
 // -----------------------------------------------------------------------------
-app.all('/api/*', (req: Request, res: Response) => {
+app.all(['/api/*', '/v1/usdt/*', '/v1/bdt/*', '/v1/bc/*', '/custom-gateway/*'], (req: Request, res: Response) => {
   res.status(404).json({
     success: false,
     error: `API Route ${req.method} ${req.path} not found.`,

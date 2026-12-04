@@ -1,0 +1,10 @@
+{
+  "config": {
+    "nagadNumber": "",
+    "bkashNumber": "",
+    "bkash1Number": "",
+    "bonusMultiplier": 2.2,
+    "defaultWebhookUrl": ""
+  },
+  "deposits": []
+}

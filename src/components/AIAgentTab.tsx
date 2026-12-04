@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { parseJsonResponse } from '../utils/safeFetchJson';
 
 // Client-safe Gemini Tool Schema Type Definitions (avoids bundling Node SDK into browser)
 export const Type = {
@@ -291,7 +292,7 @@ export const AIAgentTab: React.FC<AIAgentTabProps> = ({
         }),
       });
 
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
 
       // =========================================================================
       // 1. Intercept AI Response: Check for the presence of 'function_calls'
@@ -351,7 +352,7 @@ export const AIAgentTab: React.FC<AIAgentTabProps> = ({
               customer_email: parsed.customer_email,
             }),
           });
-          const linkPayload = await linkRes.json();
+          const linkPayload = await parseJsonResponse(linkRes);
 
           toolCallData = {
             name: 'generate_checkout_link',
@@ -455,7 +456,7 @@ export const AIAgentTab: React.FC<AIAgentTabProps> = ({
         headers,
         body: JSON.stringify(parsed),
       });
-      const linkData = await res.json();
+      const linkData = await parseJsonResponse(res);
 
       const toolResult: ToolCallResult = {
         status: 'success',

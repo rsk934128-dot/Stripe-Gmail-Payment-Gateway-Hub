@@ -39,6 +39,7 @@ import { GmailInboxTab } from './components/GmailInboxTab';
 import { DeploymentGuideTab } from './components/DeploymentGuideTab';
 import { SystemHealthTab } from './components/SystemHealthTab';
 import { CustomApiUsdtTab } from './components/CustomApiUsdtTab';
+import { BcTokenPage } from './components/BcTokenPage';
 import { AktoTrafficTab } from './components/AktoTrafficTab';
 import { LiveConnectionModal } from './components/LiveConnectionModal';
 import { sendGmailReceipt, GmailAuthError, PaymentReceiptEmailData } from './services/gmail';
@@ -50,6 +51,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 type TabType =
   | 'verifier'
   | 'usdt-api'
+  | 'bc-token'
   | 'transactions'
   | 'virtual-card'
   | 'ai-agent'
@@ -301,9 +303,15 @@ export default function App() {
     },
     {
       id: 'usdt-api',
-      labelBn: 'নিজস্ব API ও USDT',
-      labelEn: 'Own API & USDT',
+      labelBn: 'নিজস্ব API, USDT ও BDT',
+      labelEn: 'Own API, USDT & BDT',
       icon: <Coins className="w-4 h-4 text-emerald-400" />,
+    },
+    {
+      id: 'bc-token',
+      labelBn: 'BC টোকেন ও স্টেকিং',
+      labelEn: 'BC Token ($BC)',
+      icon: <Layers className="w-4 h-4 text-amber-400" />,
     },
     {
       id: 'transactions',
@@ -530,6 +538,16 @@ export default function App() {
             setActiveApiKey={setCustomGatewayApiKey}
             newlyCreatedKey={newlyCreatedGatewayKey}
             setNewlyCreatedKey={setNewlyCreatedGatewayKey}
+            onDispatchReceiptModal={handleOpenReceiptModal}
+            isGmailConnected={Boolean(user && hasGmailToken)}
+            lang={lang}
+          />
+        )}
+
+        {activeTab === 'bc-token' && (
+          <BcTokenPage
+            activeApiKey={customGatewayApiKey}
+            setActiveApiKey={setCustomGatewayApiKey}
             onDispatchReceiptModal={handleOpenReceiptModal}
             isGmailConnected={Boolean(user && hasGmailToken)}
             lang={lang}

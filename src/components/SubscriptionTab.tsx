@@ -32,6 +32,7 @@ import {
 import { SubscriptionItem } from '../types';
 import { PaymentReceiptEmailData } from '../services/gmail';
 import subscriptionBillingBanner from '../assets/images/subscription_billing_banner_1790807157156.jpg';
+import { parseJsonResponse } from '../utils/safeFetchJson';
 
 interface SubscriptionTabProps {
   manualSecretKey: string;
@@ -204,7 +205,7 @@ export const SubscriptionTab: React.FC<SubscriptionTabProps> = ({
         }),
       });
 
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok) {
         throw new Error(data.error || 'সাবস্ক্রিপশন তৈরি ব্যর্থ হয়েছে');
       }

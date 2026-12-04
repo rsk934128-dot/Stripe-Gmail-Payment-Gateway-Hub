@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { StripeKeyStatus } from '../types';
+import { parseJsonResponse } from '../utils/safeFetchJson';
 
 interface LiveConnectionModalProps {
   isOpen: boolean;
@@ -91,7 +92,7 @@ export const LiveConnectionModal: React.FC<LiveConnectionModalProps> = ({
         headers,
       });
 
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
 
       if (!res.ok || data.success === false) {
         throw new Error(data.error || 'Stripe API কী ভেরিফাই করা সম্ভব হয়নি। দয়া করে কী সঠিক কিনা যাচাই করুন।');

@@ -23,6 +23,7 @@ import {
   formatStripeMinorAmount,
 } from '../utils/currency';
 import paymentFlowDiagram from '../assets/images/payment_flow_diagram_1790806964488.jpg';
+import { parseJsonResponse } from '../utils/safeFetchJson';
 
 interface PaymentSimulatorTabProps {
   manualSecretKey: string;
@@ -98,7 +99,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
     try {
       const res = await fetch(`/api/exchange-rates?base=USD${forceRefresh ? '&refresh=true' : ''}`);
       if (res.ok) {
-        const data: ExchangeRatesResponse = await res.json();
+        const data: ExchangeRatesResponse = await parseJsonResponse(res);
         if (data.success && data.rates) {
           setFxRates((prev) => ({ ...prev, ...data.rates }));
           setFxSource(data.source);
@@ -194,7 +195,7 @@ export const PaymentSimulatorTab: React.FC<PaymentSimulatorTabProps> = ({
         }),
       });
 
-      const intentData = await res.json();
+      const intentData = await parseJsonResponse(res);
       if (!res.ok) {
         throw new Error(intentData.error || 'Payment Intent তৈরি করতে ব্যর্থ হয়েছে');
       }

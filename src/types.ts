@@ -304,13 +304,15 @@ export interface UsdtNetworkMeta {
   id: string;
   name: string;
   shortName: string;
-  family: 'tron' | 'evm';
+  family: 'tron' | 'evm' | 'btc' | 'sol';
   tokenSymbol: string;
   contractAddress: string;
   decimals: number;
   chainId?: number;
   isTestnet: boolean;
   nativeSymbol: string;
+  minConfirmations?: number;
+  minDepositAmount?: number;
   explorerTxBase: string;
   explorerAddressBase: string;
 }
@@ -328,6 +330,8 @@ export interface CustomGatewayKeyMeta {
 export interface MerchantUsdtWallets {
   tronAddress: string;
   evmAddress: string;
+  btcAddress: string;
+  solAddress: string;
   defaultWebhookUrl: string;
 }
 
@@ -335,6 +339,7 @@ export interface UsdtInvoiceItem {
   id: string;
   orderId: string;
   amountUsdt: number;
+  tokenSymbol?: string;
   network: string;
   networkName: string;
   contractAddress: string;
@@ -358,9 +363,10 @@ export interface UsdtInvoiceItem {
 
 export interface UsdtVerificationResponse {
   verified: boolean;
-  status: 'confirmed' | 'underpaid' | 'recipient_mismatch' | 'not_usdt_transfer' | 'failed_on_chain' | 'not_found' | 'rpc_error';
+  status: 'confirmed' | 'pending_confirmations' | 'underpaid' | 'recipient_mismatch' | 'not_usdt_transfer' | 'failed_on_chain' | 'not_found' | 'rpc_error';
   network: string;
   networkName: string;
+  tokenSymbol?: string;
   txHash: string;
   fromAddress?: string;
   toAddress?: string;
@@ -368,7 +374,163 @@ export interface UsdtVerificationResponse {
   contractAddress?: string;
   blockNumber?: number;
   confirmations?: number;
+  minConfirmations?: number;
+  pendingMempool?: boolean;
+  nonce?: number;
+  gasPriceGwei?: number;
+  explorerServiceNote?: string;
   timestampIso?: string;
   explorerUrl: string;
   message: string;
 }
+
+export type BdtDepositMethodId = 'NAGAD' | 'BKASH' | 'BKASH1';
+
+export interface BdtDepositMethodMeta {
+  id: BdtDepositMethodId;
+  name: string;
+  nameBn: string;
+  channelLabel: string;
+  minAmountBdt: number;
+  maxAmountBdt: number;
+  bonusMultiplier: number;
+  accentColor: string;
+  configuredNumber: string;
+  guidelines: string[];
+  guidelinesBn: string[];
+}
+
+export interface MerchantBdtConfig {
+  nagadNumber: string;
+  bkashNumber: string;
+  bkash1Number: string;
+  bonusMultiplier: number;
+  defaultWebhookUrl: string;
+}
+
+export interface BdtDepositOrder {
+  id: string;
+  orderId: string;
+  currency: 'BDT';
+  method: BdtDepositMethodId;
+  methodName: string;
+  recipientNumber: string;
+  amountBdt: number;
+  extraBonusBdt: number;
+  totalCreditBdt: number;
+  transferredAmountBdt?: number;
+  senderNumber?: string;
+  trxId?: string;
+  customerEmail: string;
+  guidelineAcknowledged: boolean;
+  status: 'awaiting_transfer' | 'credited' | 'amount_mismatch' | 'rejected';
+  failureReason?: string;
+  webhookStatus?: 'not_configured' | 'delivered' | 'failed' | 'blocked_ssrf';
+  createdAt: string;
+  confirmedAt?: string;
+}
+
+export type BcAcquisitionSource = 'wager_claim' | 'deposit' | 'trade';
+
+export interface BcStakeLot {
+  id: string;
+  source: BcAcquisitionSource;
+  amountBc: number;
+  stakedAt: string;
+  eligibleFromIso: string;
+  eligibleFromMs: number;
+  isFullHourEligible: boolean;
+}
+
+export interface BcHourlySettlement {
+  id: string;
+  hourWindowLabel: string;
+  settledAt: string;
+  inHouseProfitBcd: number;
+  thirdPartyProfitBcd: number;
+  profitSharePercent: number;
+  sharedPoolBcd: number;
+  eligibleStakedBc: number;
+  totalPoolStakedBc: number;
+  bcdEarned: number;
+  mode: 'auto' | 'manual_cycle' | 'advance_hour';
+}
+
+export interface BcActivityItem {
+  id: string;
+  type:
+    | 'wager_claim_autostake'
+    | 'deposit_bc'
+    | 'trade_bc'
+    | 'manual_stake'
+    | 'unstake_bc'
+    | 'claim_bcd'
+    | 'withdraw_bc'
+    | 'withdraw_withheld'
+    | 'withdraw_released_kyc'
+    | 'withdraw_refunded_1x'
+    | 'kyc_verified'
+    | 'gameplay_wager';
+  label: string;
+  amountBc?: number;
+  amountBcd?: number;
+  autoStaked?: boolean;
+  txHash?: string;
+  createdAt: string;
+}
+
+export interface BcWithdrawalRecord {
+  id: string;
+  amountBc: number;
+  destinationAddress: string;
+  status: 'processed' | 'withheld_aml' | 'released_kyc' | 'refunded_wager_1x';
+  reason: string;
+  wageredBcAtRequest: number;
+  required1xWagerBc: number;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface BcAmlComplianceState {
+  kycStatus: 'unverified' | 'verified';
+  kycFullName?: string;
+  kycDocumentRef?: string;
+  kycVerifiedAt?: string;
+  depositedTotalBc: number;
+  wageredTotalBc: number;
+  policyNote: string;
+}
+
+export interface BcTokenStateResponse {
+  success: boolean;
+  tokenSymbol: 'BC';
+  rewardSymbol: 'BCD';
+  solDepositAddress: string;
+  bcMintAddress: string;
+  minDepositBc: number;
+  walletBcAvailable: number;
+  totalStakedBc: number;
+  fullHourEligibleBc: number;
+  pendingNextHourBc: number;
+  bcdUnclaimed: number;
+  bcdClaimedTotal: number;
+  currentHourFloorIso: string;
+  nextSettlementIso: string;
+  secondsUntilNextHour: number;
+  hourlyConfig: {
+    totalPoolStakedBc: number;
+    inHouseProfitBcdPerHour: number;
+    thirdPartyProfitBcdPerHour: number;
+    profitSharePercent: number;
+    bcPriceUsd: number;
+    bdtPerUsd: number;
+  };
+  projectedNextHourBcd: number;
+  stakedLots: BcStakeLot[];
+  hourlySettlements: BcHourlySettlement[];
+  activities: BcActivityItem[];
+  amlCompliance: BcAmlComplianceState;
+  withdrawals: BcWithdrawalRecord[];
+}
+
+
