@@ -34,6 +34,7 @@ import {
 } from '../types';
 import { PaymentReceiptEmailData } from '../services/gmail';
 import { parseJsonResponse } from '../utils/safeFetchJson';
+import { fetchWithGatewayAuth } from '../utils/gatewayAuth';
 import { BdtDepositPanel } from './BdtDepositPanel';
 import { BcTokenPage } from './BcTokenPage';
 
@@ -245,11 +246,8 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
 
   const fetchInvoices = useCallback(async (keyOverride?: string) => {
     const token = (keyOverride ?? activeApiKey).trim();
-    if (!token) return;
     try {
-      const res = await fetch('/api/v1/usdt/invoices', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithGatewayAuth('/api/v1/usdt/invoices', token, setActiveApiKey);
       if (res.ok) {
         const data = await parseJsonResponse(res);
         setInvoices(data.invoices || []);
@@ -257,7 +255,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     } catch {
       // ignore
     }
-  }, [activeApiKey]);
+  }, [activeApiKey, setActiveApiKey]);
 
   const handleGenerateApiKey = useCallback(async (overrideName?: string, overrideMode?: 'live' | 'test') => {
     setCreatingKey(true);
@@ -318,23 +316,10 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   };
 
   const handleTestConnection = async () => {
-    if (!activeApiKey.trim()) {
-      setApiHealthResult({
-        ok: false,
-        isAuthError: true,
-        message:
-          lang === 'bn'
-            ? 'সক্রিয় Custom API Key নেই। নিচে "নতুন সেশন Key তৈরি ও পুনঃসংযোগ করুন" ক্লিক করুন।'
-            : 'No active Custom API Key. Click "Generate & Reconnect Key" below.',
-      });
-      return;
-    }
     setTestingHealth(true);
     setApiHealthResult(null);
     try {
-      const res = await fetch('/api/v1/usdt/health', {
-        headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
-      });
+      const res = await fetchWithGatewayAuth('/api/v1/usdt/health', activeApiKey, setActiveApiKey);
       const data = await parseJsonResponse(res);
       if (res.ok && data.success) {
         setApiHealthResult({
@@ -397,14 +382,6 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   };
 
   const runBalanceLookup = async (networkOverride?: string, addressOverride?: string) => {
-    if (!activeApiKey.trim()) {
-      setBalanceError(
-        lang === 'bn'
-          ? 'প্রথমে Custom API Key কানেক্ট করুন (উপরে "Generate Key" ক্লিক করুন)।'
-          : 'Connect a Custom API Key first (click Generate Key above).'
-      );
-      return;
-    }
     const targetNetwork = networkOverride ?? balanceNetwork;
     const netMeta = networks.find((n) => n.id === targetNetwork);
     const family =
@@ -451,11 +428,10 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     setBalanceError(null);
     setBalanceResult(null);
     try {
-      const res = await fetch(
+      const res = await fetchWithGatewayAuth(
         `/api/v1/usdt/balance?network=${encodeURIComponent(targetNetwork)}&address=${encodeURIComponent(addrToUse)}`,
-        {
-          headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
-        }
+        activeApiKey,
+        setActiveApiKey
       );
       const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) {
@@ -474,14 +450,6 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   const handleCheckOnChainBalance = () => runBalanceLookup();
 
   const runRecentTransfersLookup = async (networkOverride?: string, addressOverride?: string) => {
-    if (!activeApiKey.trim()) {
-      setTransfersError(
-        lang === 'bn'
-          ? 'প্রথমে Custom API Key কানেক্ট করুন।'
-          : 'Connect a Custom API Key first.'
-      );
-      return;
-    }
     const targetNetwork = networkOverride ?? balanceNetwork;
     const netMeta = networks.find((n) => n.id === targetNetwork);
     const family =
@@ -528,11 +496,10 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     setTransfersError(null);
     setTransfersResult(null);
     try {
-      const res = await fetch(
+      const res = await fetchWithGatewayAuth(
         `/api/v1/usdt/transfers?network=${encodeURIComponent(targetNetwork)}&address=${encodeURIComponent(addrToUse)}`,
-        {
-          headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
-        }
+        activeApiKey,
+        setActiveApiKey
       );
       const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) {
@@ -559,14 +526,6 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   };
 
   const runMultiChainScan = async (addressOverride?: string, autoSelectBest: boolean = true) => {
-    if (!activeApiKey.trim()) {
-      setScanError(
-        lang === 'bn'
-          ? 'প্রথমে Custom API Key কানেক্ট করুন।'
-          : 'Connect a Custom API Key first.'
-      );
-      return;
-    }
     const addrToUse = (addressOverride ?? balanceAddress).trim() || wallets.evmAddress;
     if (!addrToUse || !/^0x[0-9a-fA-F]{40}$/.test(addrToUse)) {
       setScanError(
@@ -581,9 +540,11 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     setScanError(null);
     setScanResult(null);
     try {
-      const res = await fetch(`/api/v1/usdt/scan?address=${encodeURIComponent(addrToUse)}`, {
-        headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
-      });
+      const res = await fetchWithGatewayAuth(
+        `/api/v1/usdt/scan?address=${encodeURIComponent(addrToUse)}`,
+        activeApiKey,
+        setActiveApiKey
+      );
       const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) {
         setScanError(data.error || 'Multi-chain scan failed');
@@ -636,14 +597,6 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   const handleCreateInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
     setInvoiceError(null);
-    if (!activeApiKey.trim()) {
-      setInvoiceError(
-        lang === 'bn'
-          ? 'প্রথমে উপরে আপনার নিজের Custom API Key তৈরি বা কানেক্ট করুন।'
-          : 'Please generate or connect your Custom API Key first.'
-      );
-      return;
-    }
 
     const netMeta = networks.find((n) => n.id === invoiceNetwork);
     const invFamily =
@@ -676,12 +629,9 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
 
     setCreatingInvoice(true);
     try {
-      const res = await fetch('/api/v1/usdt/invoices', {
+      const res = await fetchWithGatewayAuth('/api/v1/usdt/invoices', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeApiKey.trim()}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           network: invoiceNetwork,
           amountUsdt: invoiceAmount,
@@ -719,15 +669,6 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     setVerifyError(null);
     setVerificationResult(null);
 
-    if (!activeApiKey.trim()) {
-      setVerifyError(
-        lang === 'bn'
-          ? 'ভেরিফাই করতে প্রথমে Custom API Key কানেক্ট করুন।'
-          : 'Connect your Custom API Key first to verify transactions.'
-      );
-      return;
-    }
-
     const txToCheck = (overrides?.txHash ?? verifyTxHash).trim();
     const netToUse = overrides?.network ?? verifyNetwork;
     const invToUse = overrides && 'invoiceId' in overrides ? (overrides.invoiceId || '').trim() : verifyInvoiceId.trim();
@@ -744,12 +685,9 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
 
     setVerifyingTx(true);
     try {
-      const res = await fetch('/api/v1/usdt/verify-tx', {
+      const res = await fetchWithGatewayAuth('/api/v1/usdt/verify-tx', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeApiKey.trim()}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           network: netToUse,
           txHash: txToCheck,
@@ -891,6 +829,7 @@ console.log("Verified:", data.verification?.verified, data.verification?.amountU
       {gatewayCurrency === 'bdt' && (
         <BdtDepositPanel
           activeApiKey={activeApiKey}
+          setActiveApiKey={setActiveApiKey}
           onRequireSessionKey={() => handleGenerateApiKey('Console Live Session', 'live')}
           onDispatchReceiptModal={onDispatchReceiptModal}
           isGmailConnected={isGmailConnected}

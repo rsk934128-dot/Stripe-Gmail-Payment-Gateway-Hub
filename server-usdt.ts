@@ -235,7 +235,8 @@ export interface VerifiedUsdtPaymentCallback {
   explorerUrl: string;
 }
 
-const REGISTRY_FILE_PATH = path.join(os.tmpdir(), 'usdt-gateway-registry.json');
+const REGISTRY_FILE_PATH = path.resolve(process.cwd(), '.usdt-gateway-registry.json');
+const LEGACY_TMP_REGISTRY_PATH = path.join(os.tmpdir(), 'usdt-gateway-registry.json');
 
 const gatewayKeys: StoredGatewayApiKey[] = [];
 const usdtInvoices: UsdtInvoiceRecord[] = [];
@@ -269,14 +270,19 @@ interface PersistedRegistryShape {
 
 function loadPersistedRegistry() {
   try {
-    if (!fs.existsSync(REGISTRY_FILE_PATH)) return;
-    const raw = fs.readFileSync(REGISTRY_FILE_PATH, 'utf8');
+    const sourcePath = fs.existsSync(REGISTRY_FILE_PATH)
+      ? REGISTRY_FILE_PATH
+      : fs.existsSync(LEGACY_TMP_REGISTRY_PATH)
+      ? LEGACY_TMP_REGISTRY_PATH
+      : null;
+    if (!sourcePath) return;
+    const raw = fs.readFileSync(sourcePath, 'utf8');
     if (!raw.trim()) return;
     const parsed = JSON.parse(raw) as PersistedRegistryShape;
 
     if (Array.isArray(parsed.keys)) {
       gatewayKeys.length = 0;
-      for (const item of parsed.keys.slice(0, 25)) {
+      for (const item of parsed.keys.slice(0, 100)) {
         if (
           item &&
           typeof item.id === 'string' &&
@@ -327,7 +333,7 @@ function persistRegistry(force = true) {
   try {
     // Only hashed keys (keyHash) and non-secret metadata are persisted; raw secrets are never written to disk.
     const payload: PersistedRegistryShape = {
-      keys: gatewayKeys.slice(0, 25),
+      keys: gatewayKeys.slice(0, 100),
       wallets: merchantWalletConfig,
       invoices: usdtInvoices.slice(0, 100),
     };
@@ -2139,7 +2145,7 @@ export function createUsdtGatewayRouter(options: {
       requestCount: 0,
     };
     gatewayKeys.unshift(record);
-    if (gatewayKeys.length > 25) gatewayKeys.length = 25;
+    if (gatewayKeys.length > 100) gatewayKeys.length = 100;
     persistRegistry(true);
 
     const { keyHash: _hash, ...safeMeta } = record;

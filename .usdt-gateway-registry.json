@@ -1,0 +1,11 @@
+{
+  "keys": [],
+  "wallets": {
+    "tronAddress": "",
+    "evmAddress": "",
+    "btcAddress": "",
+    "solAddress": "",
+    "defaultWebhookUrl": ""
+  },
+  "invoices": []
+}

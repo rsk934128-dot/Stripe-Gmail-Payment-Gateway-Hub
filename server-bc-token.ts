@@ -112,6 +112,17 @@ interface PersistedBcState {
     policyNote: string;
   };
   withdrawals: BcWithdrawalRecord[];
+  responsibleGambling: {
+    age18Confirmed: boolean;
+    ageConfirmedAt?: string;
+    status: 'active' | 'cooling_off_7d' | 'self_excluded_6m';
+    lockedUntilIso?: string;
+    marketingOptOut: boolean;
+    dailyWagerLimitBc: number;
+    quickAssessmentYesCount: number;
+    ga20YesCount: number;
+    lastAssessmentAt?: string;
+  };
 }
 
 function getHourFloorMs(ms: number): number {
@@ -150,6 +161,14 @@ const bcState: PersistedBcState = {
     policyNote: AML_POLICY_NOTE,
   },
   withdrawals: [],
+  responsibleGambling: {
+    age18Confirmed: true,
+    status: 'active',
+    marketingOptOut: false,
+    dailyWagerLimitBc: 0,
+    quickAssessmentYesCount: 0,
+    ga20YesCount: 0,
+  },
 };
 
 function loadBcState() {
@@ -201,6 +220,23 @@ function loadBcState() {
     }
     if (Array.isArray(parsed.withdrawals)) {
       bcState.withdrawals = parsed.withdrawals.slice(0, 100);
+    }
+    if (parsed.responsibleGambling) {
+      bcState.responsibleGambling = {
+        ...bcState.responsibleGambling,
+        ...parsed.responsibleGambling,
+        age18Confirmed: parsed.responsibleGambling.age18Confirmed !== false,
+        status:
+          parsed.responsibleGambling.status === 'self_excluded_6m'
+            ? 'self_excluded_6m'
+            : parsed.responsibleGambling.status === 'cooling_off_7d'
+            ? 'cooling_off_7d'
+            : 'active',
+        marketingOptOut: Boolean(parsed.responsibleGambling.marketingOptOut),
+        dailyWagerLimitBc: Math.max(0, Number(parsed.responsibleGambling.dailyWagerLimitBc) || 0),
+        quickAssessmentYesCount: Math.max(0, Number(parsed.responsibleGambling.quickAssessmentYesCount) || 0),
+        ga20YesCount: Math.max(0, Number(parsed.responsibleGambling.ga20YesCount) || 0),
+      };
     }
   } catch (err) {
     console.warn('Unable to load BC token staking state:', (err as any)?.message || err);
@@ -328,7 +364,29 @@ function buildPublicState() {
     activities: bcState.activities,
     amlCompliance: bcState.amlCompliance,
     withdrawals: bcState.withdrawals,
+    responsibleGambling: bcState.responsibleGambling,
   };
+}
+
+function getActiveResponsibleLockError(): string | null {
+  const rg = bcState.responsibleGambling;
+  if (!rg.age18Confirmed) {
+    return 'Strictly 18+: Gambling activities are forbidden for individuals under age 18. Confirm 18+ eligibility before wagering or depositing.';
+  }
+  if (rg.status === 'cooling_off_7d' || rg.status === 'self_excluded_6m') {
+    const untilMs = rg.lockedUntilIso ? Date.parse(rg.lockedUntilIso) : 0;
+    if (!untilMs || untilMs > Date.now()) {
+      const label =
+        rg.status === 'self_excluded_6m'
+          ? '6-month minimum self-exclusion'
+          : '7-day cooling-off period';
+      return `Account locked under ${label}${rg.lockedUntilIso ? ` until ${new Date(rg.lockedUntilIso).toLocaleString()}` : ''}. Wagering and deposits are disabled; support is available 24/7 via Gamblers Anonymous, Gambling Therapy, NCPG, or GamCare.`;
+    }
+    rg.status = 'active';
+    rg.lockedUntilIso = undefined;
+    persistBcState();
+  }
+  return null;
 }
 
 export function createBcTokenRouter(options: {
@@ -356,12 +414,25 @@ export function createBcTokenRouter(options: {
 
   // 1. Wager & earn Instant $BC -> Auto-staked when you claim
   router.post('/v1/bc/wager-claim', requireGatewayAuth, (req: Request, res: Response) => {
+    const lockErr = getActiveResponsibleLockError();
+    if (lockErr) {
+      return res.status(403).json({ success: false, error: lockErr });
+    }
     const instantBcAmount = round6(Number(req.body?.instantBcAmount) || 0);
     const wagerVolumeUsd = round2(Number(req.body?.wagerVolumeUsd) || 0);
     if (!Number.isFinite(instantBcAmount) || instantBcAmount <= 0 || instantBcAmount > 10_000_000) {
       return res.status(400).json({
         success: false,
         error: 'Enter a valid Instant $BC reward amount greater than 0.',
+      });
+    }
+    const projectedDelta =
+      wagerVolumeUsd > 0 ? round6(wagerVolumeUsd / bcState.hourlyConfig.bcPriceUsd) : instantBcAmount;
+    const limitBc = bcState.responsibleGambling.dailyWagerLimitBc;
+    if (limitBc > 0 && bcState.amlCompliance.wageredTotalBc + projectedDelta > limitBc + 1e-6) {
+      return res.status(403).json({
+        success: false,
+        error: `Responsible Gambling limit reached: Your configured budget limit is ${limitBc} $BC (current wagered: ${bcState.amlCompliance.wageredTotalBc} $BC).`,
       });
     }
 
@@ -406,6 +477,10 @@ export function createBcTokenRouter(options: {
 
   // 2. Deposit $BC -> Credited to available wallet (Manually stake to the Staking Pool)
   router.post('/v1/bc/deposit-sync', requireGatewayAuth, async (req: Request, res: Response) => {
+    const lockErr = getActiveResponsibleLockError();
+    if (lockErr) {
+      return res.status(403).json({ success: false, error: lockErr });
+    }
     const txSignature = String(req.body?.txSignature || '').trim();
 
     if (txSignature) {
@@ -495,6 +570,10 @@ export function createBcTokenRouter(options: {
 
   // 3. Trade for $BC -> Credited to available wallet (Manually stake to the Staking Pool)
   router.post('/v1/bc/trade', requireGatewayAuth, (req: Request, res: Response) => {
+    const lockErr = getActiveResponsibleLockError();
+    if (lockErr) {
+      return res.status(403).json({ success: false, error: lockErr });
+    }
     const payCurrency = String(req.body?.payCurrency || 'USDT').toUpperCase();
     const payAmount = round6(Number(req.body?.payAmount) || 0);
 
@@ -786,11 +865,22 @@ export function createBcTokenRouter(options: {
 
   // 9. Log gameplay wager toward 1x AML requirement
   router.post('/v1/bc/gameplay-wager', requireGatewayAuth, (req: Request, res: Response) => {
+    const lockErr = getActiveResponsibleLockError();
+    if (lockErr) {
+      return res.status(403).json({ success: false, error: lockErr });
+    }
     const wagerBc = round6(Number(req.body?.wagerBc) || 0);
     if (!Number.isFinite(wagerBc) || wagerBc <= 0 || wagerBc > 50_000_000) {
       return res.status(400).json({
         success: false,
         error: 'Enter a valid gameplay wager amount in $BC greater than 0.',
+      });
+    }
+    const limitBc = bcState.responsibleGambling.dailyWagerLimitBc;
+    if (limitBc > 0 && bcState.amlCompliance.wageredTotalBc + wagerBc > limitBc + 1e-6) {
+      return res.status(403).json({
+        success: false,
+        error: `Responsible Gambling limit reached: Your configured budget limit is ${limitBc} $BC (current wagered: ${bcState.amlCompliance.wageredTotalBc} $BC).`,
       });
     }
 
@@ -1013,6 +1103,119 @@ export function createBcTokenRouter(options: {
       success: true,
       withdrawal: record,
       message: `1x gameplay achieved! Withheld withdrawal of ${record.amountBc} $BC refunded to your available balance.`,
+      state: buildPublicState(),
+    });
+  });
+
+  // 13. Responsible Gambling: Confirm 18+ eligibility
+  router.post('/v1/bc/responsible-gambling/age-confirm', requireGatewayAuth, (req: Request, res: Response) => {
+    const confirmed = Boolean(req.body?.age18Confirmed);
+    bcState.responsibleGambling.age18Confirmed = confirmed;
+    bcState.responsibleGambling.ageConfirmedAt = confirmed ? new Date().toISOString() : undefined;
+    persistBcState();
+
+    return res.json({
+      success: true,
+      responsibleGambling: bcState.responsibleGambling,
+      message: confirmed
+        ? 'Confirmed legal gambling age (18+).'
+        : '18+ restriction enforced: Underage gambling is strictly prohibited; deposits and wagers are locked.',
+      state: buildPublicState(),
+    });
+  });
+
+  // 14. Responsible Gambling: Set Wager Budget Limit & Marketing Preferences
+  router.post('/v1/bc/responsible-gambling/limits', requireGatewayAuth, (req: Request, res: Response) => {
+    const limitBc = round2(Math.max(0, Number(req.body?.dailyWagerLimitBc) || 0));
+    bcState.responsibleGambling.dailyWagerLimitBc = limitBc;
+    if (typeof req.body?.marketingOptOut === 'boolean') {
+      bcState.responsibleGambling.marketingOptOut = req.body.marketingOptOut;
+    }
+    persistBcState();
+
+    return res.json({
+      success: true,
+      responsibleGambling: bcState.responsibleGambling,
+      message:
+        limitBc > 0
+          ? `Responsible Gambling wager budget set to ${limitBc.toLocaleString()} $BC.`
+          : 'Responsible Gambling wager budget limit cleared.',
+      state: buildPublicState(),
+    });
+  });
+
+  // 15. Responsible Gambling: Activate 7-Day Cooling-Off, Minimum 6-Month Self-Exclusion, or Support Review
+  router.post('/v1/bc/responsible-gambling/lock', requireGatewayAuth, (req: Request, res: Response) => {
+    const action = String(req.body?.action || '');
+    if (action === 'cooling_off_7d') {
+      const until = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+      bcState.responsibleGambling.status = 'cooling_off_7d';
+      bcState.responsibleGambling.lockedUntilIso = until;
+      persistBcState();
+      return res.json({
+        success: true,
+        responsibleGambling: bcState.responsibleGambling,
+        message: `7-day cooling-off period activated until ${new Date(until).toLocaleDateString()}. Wagering and deposits are paused.`,
+        state: buildPublicState(),
+      });
+    }
+
+    if (action === 'self_excluded_6m') {
+      const until = new Date(Date.now() + 180 * 24 * 3600 * 1000).toISOString();
+      bcState.responsibleGambling.status = 'self_excluded_6m';
+      bcState.responsibleGambling.lockedUntilIso = until;
+      bcState.responsibleGambling.marketingOptOut = true;
+      persistBcState();
+      return res.json({
+        success: true,
+        responsibleGambling: bcState.responsibleGambling,
+        message: `Self-exclusion activated for minimum 6 months (until ${new Date(until).toLocaleDateString()}). Account is locked and no promotional material will be sent.`,
+        state: buildPublicState(),
+      });
+    }
+
+    if (action === 'support_review_unlock') {
+      const note = String(req.body?.supportTicketNote || '').trim();
+      if (note.length < 6) {
+        return res.status(400).json({
+          success: false,
+          error: 'Customer Support confirmation note (6+ characters) is required to review an active lock.',
+        });
+      }
+      bcState.responsibleGambling.status = 'active';
+      bcState.responsibleGambling.lockedUntilIso = undefined;
+      persistBcState();
+      return res.json({
+        success: true,
+        responsibleGambling: bcState.responsibleGambling,
+        message: 'Responsible Gambling lock updated via Customer Support review.',
+        state: buildPublicState(),
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      error: 'Specify action as "cooling_off_7d", "self_excluded_6m", or "support_review_unlock".',
+    });
+  });
+
+  // 16. Responsible Gambling: Save Quick Check & GA 20-Question Self-Assessment Score
+  router.post('/v1/bc/responsible-gambling/assessment', requireGatewayAuth, (req: Request, res: Response) => {
+    const quickYes = Math.max(0, Math.min(6, Math.round(Number(req.body?.quickAssessmentYesCount) || 0)));
+    const ga20Yes = Math.max(0, Math.min(20, Math.round(Number(req.body?.ga20YesCount) || 0)));
+    bcState.responsibleGambling.quickAssessmentYesCount = quickYes;
+    bcState.responsibleGambling.ga20YesCount = ga20Yes;
+    bcState.responsibleGambling.lastAssessmentAt = new Date().toISOString();
+    persistBcState();
+
+    const highRisk = ga20Yes >= 7 || quickYes >= 4;
+    return res.json({
+      success: true,
+      highRisk,
+      responsibleGambling: bcState.responsibleGambling,
+      message: highRisk
+        ? `Assessment saved (${ga20Yes}/20 GA-20 YES · ${quickYes}/6 Quick Check YES): 7+ YES answers suggest seeking support or activating 6-month self-exclusion.`
+        : `Assessment saved (${ga20Yes}/20 GA-20 YES · ${quickYes}/6 Quick Check YES). Keep playing strictly within disposable limits.`,
       state: buildPublicState(),
     });
   });

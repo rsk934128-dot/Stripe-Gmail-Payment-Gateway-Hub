@@ -20,9 +20,11 @@ import {
 } from '../types';
 import { PaymentReceiptEmailData } from '../services/gmail';
 import { parseJsonResponse } from '../utils/safeFetchJson';
+import { fetchWithGatewayAuth } from '../utils/gatewayAuth';
 
 interface BdtDepositPanelProps {
   activeApiKey: string;
+  setActiveApiKey: React.Dispatch<React.SetStateAction<string>>;
   onRequireSessionKey: () => Promise<void>;
   onDispatchReceiptModal: (data: PaymentReceiptEmailData) => void;
   isGmailConnected: boolean;
@@ -80,7 +82,8 @@ function generateUniqueOrderId(): string {
 
 export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
   activeApiKey,
-  onRequireSessionKey,
+  setActiveApiKey,
+  onRequireSessionKey: _onRequireSessionKey,
   onDispatchReceiptModal,
   isGmailConnected,
   lang = 'bn',
@@ -155,11 +158,8 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
   }, []);
 
   const fetchBdtDeposits = useCallback(async () => {
-    if (!activeApiKey.trim()) return;
     try {
-      const res = await fetch('/api/v1/bdt/deposits', {
-        headers: { Authorization: `Bearer ${activeApiKey.trim()}` },
-      });
+      const res = await fetchWithGatewayAuth('/api/v1/bdt/deposits', activeApiKey, setActiveApiKey);
       if (res.ok) {
         const data = await parseJsonResponse(res);
         if (Array.isArray(data.deposits)) {
@@ -169,7 +169,7 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
     } catch {
       // ignore
     }
-  }, [activeApiKey]);
+  }, [activeApiKey, setActiveApiKey]);
 
   useEffect(() => {
     loadBdtMetadata();
@@ -250,11 +250,6 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
     setSubmitError(null);
     setConfirmResult(null);
 
-    if (!activeApiKey.trim()) {
-      await onRequireSessionKey();
-      return;
-    }
-
     const effectiveRecipient = recipientNumber.trim() || configuredNumberForSelected.trim();
     if (!effectiveRecipient) {
       setSubmitError(
@@ -267,12 +262,9 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
 
     setSubmittingDeposit(true);
     try {
-      const res = await fetch('/api/v1/bdt/deposits', {
+      const res = await fetchWithGatewayAuth('/api/v1/bdt/deposits', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeApiKey.trim()}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           method: selectedMethod,
           amountBdt: parsedAmount,
@@ -304,19 +296,11 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
     if (!activeOrder) return;
     setConfirmResult(null);
 
-    if (!activeApiKey.trim()) {
-      await onRequireSessionKey();
-      return;
-    }
-
     setConfirming(true);
     try {
-      const res = await fetch('/api/v1/bdt/deposits/confirm', {
+      const res = await fetchWithGatewayAuth('/api/v1/bdt/deposits/confirm', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeApiKey.trim()}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           depositId: activeOrder.id,
           orderId: activeOrder.orderId,

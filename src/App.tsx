@@ -43,6 +43,7 @@ import { BcTokenPage } from './components/BcTokenPage';
 import { AktoTrafficTab } from './components/AktoTrafficTab';
 import { LiveConnectionModal } from './components/LiveConnectionModal';
 import { sendGmailReceipt, GmailAuthError, PaymentReceiptEmailData } from './services/gmail';
+import { mintGatewaySessionKey } from './utils/gatewayAuth';
 import { StripeKeyStatus } from './types';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PWABuilderModal } from './components/PWABuilderModal';
@@ -109,9 +110,14 @@ export default function App() {
     }
   }, [keyStatus]);
 
-  // Custom USDT Gateway session key kept strictly in React memory across tab switches
+  // Custom USDT Gateway session key kept in React memory and auto-bootstrapped cleanly
   const [customGatewayApiKey, setCustomGatewayApiKey] = useState<string>('');
   const [newlyCreatedGatewayKey, setNewlyCreatedGatewayKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (customGatewayApiKey.trim()) return;
+    mintGatewaySessionKey(setCustomGatewayApiKey).catch(() => {});
+  }, [customGatewayApiKey]);
 
   // Email confirmation modal state
   const [emailModalOpen, setEmailModalOpen] = useState<boolean>(false);

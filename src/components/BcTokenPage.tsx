@@ -12,10 +12,12 @@ import {
   Layers,
   CheckCircle2,
   AlertTriangle,
+  ExternalLink,
 } from 'lucide-react';
 import { BcTokenStateResponse } from '../types';
 import { PaymentReceiptEmailData } from '../services/gmail';
 import { parseJsonResponse } from '../utils/safeFetchJson';
+import { fetchWithGatewayAuth } from '../utils/gatewayAuth';
 
 interface BcTokenPageProps {
   activeApiKey: string;
@@ -28,6 +30,38 @@ interface BcTokenPageProps {
 const SAMPLE_SOL_BC_TX =
   '3qCtJyzPJnDsuzoJqf3r2xVE1AqxNYo9gpcqJ9Adj7CRFgEhGhVB3FS6iELkuk9MVoMu532NSG1cZqcgc27HiYkD';
 const SAMPLE_SOL_BC_RECIPIENT = 'Ejxa27mKn73GeLhjQd7DbLQp7yDVdhpo5WirY5h4Pgsd';
+
+const QUICK_ASSESSMENT_QUESTIONS = [
+  'Does gambling affect your work?',
+  'Has gambling caused arguments with family/friends?',
+  'Do you always return to win back your losses?',
+  'Have you borrowed money to gamble?',
+  'Do you see gambling as a source of income?',
+  'Do you find it difficult to limit your gambling?',
+];
+
+const GA_20_QUESTIONS = [
+  'Has gambling made you lose significant time from work or school?',
+  'Has it negatively impacted your home life?',
+  'Has it damaged your reputation?',
+  'Have you felt remorse after gambling?',
+  'Do you gamble to solve financial issues?',
+  'Has gambling diminished your ambition or efficiency?',
+  'Do you continue gambling to win back losses?',
+  'After winning, do you feel a strong urge to return and win more?',
+  'Do you often gamble until your last dollar is spent?',
+  'Do you borrow money to finance gambling?',
+  'Have you sold possessions to fund gambling?',
+  'Are you reluctant to spend "gambling money" on normal expenditures?',
+  'Does gambling make you careless of your own or your family\'s welfare?',
+  'Do you gamble for longer than intended?',
+  'Do you gamble to escape worries?',
+  'Have you committed or considered committing illegal acts to finance gambling?',
+  'Does gambling disrupt your sleep?',
+  'Do you gamble when emotionally upset?',
+  'Do you gamble to celebrate good fortune?',
+  'Have you considered self-harm or suicide due to gambling?',
+];
 
 export const BcTokenPage: React.FC<BcTokenPageProps> = ({
   activeApiKey,
@@ -92,6 +126,14 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
   const [loggingGameplay, setLoggingGameplay] = useState<boolean>(false);
   const [resolvingWithdrawalId, setResolvingWithdrawalId] = useState<string | null>(null);
 
+  // Responsible Gambling (18+) & Self-Exclusion
+  const [rgBudgetInput, setRgBudgetInput] = useState<string>('0');
+  const [rgSupportNoteInput, setRgSupportNoteInput] = useState<string>('');
+  const [savingRgAction, setSavingRgAction] = useState<boolean>(false);
+  const [quickChecks, setQuickChecks] = useState<boolean[]>(() => QUICK_ASSESSMENT_QUESTIONS.map(() => false));
+  const [ga20Checks, setGa20Checks] = useState<boolean[]>(() => GA_20_QUESTIONS.map(() => false));
+  const [showGa20Checklist, setShowGa20Checklist] = useState<boolean>(false);
+
   const copyText = (text: string, id: string) => {
     if (navigator?.clipboard?.writeText) {
       navigator.clipboard.writeText(text);
@@ -100,28 +142,10 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  const ensureSessionKey = useCallback(async (): Promise<string> => {
-    if (activeApiKey.trim()) return activeApiKey.trim();
-    const res = await fetch('/api/custom-gateway/keys', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'BC Token Session', mode: 'live' }),
-    });
-    const data = await parseJsonResponse(res);
-    if (res.ok && data.apiKey) {
-      setActiveApiKey(data.apiKey);
-      return data.apiKey;
-    }
-    throw new Error(data.error || 'Unable to initialize session API key');
-  }, [activeApiKey, setActiveApiKey]);
-
   const fetchBcState = useCallback(async () => {
     setLoading(true);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/state', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetchWithGatewayAuth('/api/v1/bc/state', activeApiKey, setActiveApiKey);
       const data = await parseJsonResponse(res);
       if (res.ok && data.success) {
         setState(data);
@@ -130,13 +154,16 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
           setPoolInHouseInput(String(data.hourlyConfig.inHouseProfitBcdPerHour));
           setPoolThirdPartyInput(String(data.hourlyConfig.thirdPartyProfitBcdPerHour));
         }
+        if (data.responsibleGambling) {
+          setRgBudgetInput(String(data.responsibleGambling.dailyWagerLimitBc ?? 0));
+        }
       }
     } catch (err: any) {
       setStatusMsg({ ok: false, text: err?.message || 'Failed to load BC Token state.' });
     } finally {
       setLoading(false);
     }
-  }, [ensureSessionKey]);
+  }, [activeApiKey, setActiveApiKey]);
 
   useEffect(() => {
     if (activeApiKey.trim()) {
@@ -177,13 +204,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setClaimingWager(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/wager-claim', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/wager-claim', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           wagerVolumeUsd: Number(wagerVolumeUsd) || 0,
           instantBcAmount: Number(instantBcAmount) || 0,
@@ -205,7 +228,6 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setDepositingBc(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
       const payload =
         depositMode === 'onchain'
           ? {
@@ -214,12 +236,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
             }
           : { amountBc: Number(depositDirectAmount) || 0 };
 
-      const res = await fetch('/api/v1/bc/deposit-sync', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/deposit-sync', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const data = await parseJsonResponse(res);
@@ -241,13 +260,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setTradingBc(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/trade', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/trade', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           payCurrency: tradeCurrency,
           payAmount: Number(tradePayAmount) || 0,
@@ -271,13 +286,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setStakingAction(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/stake', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/stake', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           stakeAll
             ? { stakeAll: true, source: 'deposit' }
@@ -300,13 +311,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setStakingAction(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/unstake', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/unstake', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           unstakeAll
             ? { unstakeAll: true }
@@ -329,13 +336,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setSettlingHour(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/settle-hour', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/settle-hour', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ advanceOneFullHour }),
       });
       const data = await parseJsonResponse(res);
@@ -353,13 +356,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setClaimingBcd(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/claim-bcd', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/claim-bcd', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
       const data = await parseJsonResponse(res);
@@ -382,13 +381,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     e.preventDefault();
     setSavingPoolConfig(true);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/pool-config', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/pool-config', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inHouseProfitBcdPerHour: Number(poolInHouseInput) || 0,
           thirdPartyProfitBcdPerHour: Number(poolThirdPartyInput) || 0,
@@ -410,13 +405,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setSubmittingWithdraw(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/withdraw', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/withdraw', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           amountBc: Number(withdrawAmountInput) || 0,
           destinationAddress: withdrawAddressInput.trim(),
@@ -439,13 +430,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setVerifyingKyc(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/kyc/verify', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/kyc/verify', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName: kycFullName.trim(),
           documentType: kycDocType.trim(),
@@ -468,13 +455,9 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setLoggingGameplay(true);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch('/api/v1/bc/gameplay-wager', {
+      const res = await fetchWithGatewayAuth('/api/v1/bc/gameplay-wager', activeApiKey, setActiveApiKey, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wagerBc: Number(gameplayWagerInput) || 0 }),
       });
       const data = await parseJsonResponse(res);
@@ -495,15 +478,16 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
     setResolvingWithdrawalId(withdrawalId);
     setStatusMsg(null);
     try {
-      const token = await ensureSessionKey();
-      const res = await fetch(`/api/v1/bc/withdrawals/${encodeURIComponent(withdrawalId)}/resolve`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ resolution }),
-      });
+      const res = await fetchWithGatewayAuth(
+        `/api/v1/bc/withdrawals/${encodeURIComponent(withdrawalId)}/resolve`,
+        activeApiKey,
+        setActiveApiKey,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ resolution }),
+        }
+      );
       const data = await parseJsonResponse(res);
       if (!res.ok || !data.success) throw new Error(data.error || 'Unable to resolve withdrawal');
       if (data.state) setState(data.state);
@@ -512,6 +496,116 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
       setStatusMsg({ ok: false, text: err.message });
     } finally {
       setResolvingWithdrawalId(null);
+    }
+  };
+
+  const handleToggle18Plus = async (confirmed: boolean) => {
+    setSavingRgAction(true);
+    setStatusMsg(null);
+    try {
+      const res = await fetchWithGatewayAuth(
+        '/api/v1/bc/responsible-gambling/age-confirm',
+        activeApiKey,
+        setActiveApiKey,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ age18Confirmed: confirmed }),
+        }
+      );
+      const data = await parseJsonResponse(res);
+      if (!res.ok || !data.success) throw new Error(data.error || 'Unable to update 18+ status');
+      if (data.state) setState(data.state);
+      setStatusMsg({ ok: confirmed, text: data.message });
+    } catch (err: any) {
+      setStatusMsg({ ok: false, text: err.message });
+    } finally {
+      setSavingRgAction(false);
+    }
+  };
+
+  const handleSaveRgLimits = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingRgAction(true);
+    setStatusMsg(null);
+    try {
+      const res = await fetchWithGatewayAuth(
+        '/api/v1/bc/responsible-gambling/limits',
+        activeApiKey,
+        setActiveApiKey,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dailyWagerLimitBc: Number(rgBudgetInput) || 0 }),
+        }
+      );
+      const data = await parseJsonResponse(res);
+      if (!res.ok || !data.success) throw new Error(data.error || 'Unable to save budget limit');
+      if (data.state) setState(data.state);
+      setStatusMsg({ ok: true, text: data.message });
+    } catch (err: any) {
+      setStatusMsg({ ok: false, text: err.message });
+    } finally {
+      setSavingRgAction(false);
+    }
+  };
+
+  const handleRgLock = async (action: 'cooling_off_7d' | 'self_excluded_6m' | 'support_review_unlock') => {
+    setSavingRgAction(true);
+    setStatusMsg(null);
+    try {
+      const res = await fetchWithGatewayAuth(
+        '/api/v1/bc/responsible-gambling/lock',
+        activeApiKey,
+        setActiveApiKey,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action,
+            supportTicketNote: rgSupportNoteInput.trim(),
+          }),
+        }
+      );
+      const data = await parseJsonResponse(res);
+      if (!res.ok || !data.success) throw new Error(data.error || 'Unable to update lock status');
+      if (data.state) setState(data.state);
+      if (action === 'support_review_unlock') setRgSupportNoteInput('');
+      setStatusMsg({ ok: true, text: data.message });
+    } catch (err: any) {
+      setStatusMsg({ ok: false, text: err.message });
+    } finally {
+      setSavingRgAction(false);
+    }
+  };
+
+  const handleSaveAssessment = async () => {
+    setSavingRgAction(true);
+    setStatusMsg(null);
+    try {
+      const quickYes = quickChecks.filter(Boolean).length;
+      const ga20Yes = ga20Checks.filter(Boolean).length;
+      const res = await fetchWithGatewayAuth(
+        '/api/v1/bc/responsible-gambling/assessment',
+        activeApiKey,
+        setActiveApiKey,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            quickAssessmentYesCount: quickYes,
+            ga20YesCount: ga20Yes,
+          }),
+        }
+      );
+      const data = await parseJsonResponse(res);
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save assessment');
+      if (data.state) setState(data.state);
+      setStatusMsg({ ok: !data.highRisk, text: data.message });
+    } catch (err: any) {
+      setStatusMsg({ ok: false, text: err.message });
+    } finally {
+      setSavingRgAction(false);
     }
   };
 
@@ -1500,6 +1594,288 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
             ))}
           </div>
         )}
+      </section>
+
+      {/* ===================================================================== */}
+      {/* RESPONSIBLE GAMBLING (18+), SELF-EXCLUSION & SUPPORT RESOURCES */}
+      {/* ===================================================================== */}
+      <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5">
+        <div className="flex flex-col md:flex-row md:items-start justify-between gap-3 border-b border-slate-800 pb-4">
+          <div className="space-y-1 max-w-3xl">
+            <h3 className="text-base font-bold text-white">
+              Responsible Gambling &amp; Underage Protection (18+ Only)
+            </h3>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Gambling under age 18 is strictly prohibited at BC.GAME. Random checks run through deposit payment portals—if underage gambling is detected, all winnings are forfeited, accounts are closed, and authorities in the child&apos;s country of residence are notified. Play for entertainment only, never chase losses, and only risk disposable income (all casino games carry an inherent RTP and house edge).
+            </p>
+          </div>
+          <div className="text-xs font-mono text-right shrink-0 space-y-1 tabular-nums">
+            <div className={state?.responsibleGambling?.age18Confirmed !== false ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+              Age Gate: {state?.responsibleGambling?.age18Confirmed !== false ? '18+ Confirmed' : 'Locked (Under 18)'}
+            </div>
+            <div
+              className={
+                state?.responsibleGambling?.status === 'self_excluded_6m'
+                  ? 'text-rose-300 font-bold'
+                  : state?.responsibleGambling?.status === 'cooling_off_7d'
+                  ? 'text-amber-300 font-bold'
+                  : 'text-slate-300'
+              }
+            >
+              Account Status:{' '}
+              {state?.responsibleGambling?.status === 'self_excluded_6m'
+                ? 'Self-Excluded (6+ Months)'
+                : state?.responsibleGambling?.status === 'cooling_off_7d'
+                ? '7-Day Cooling-Off'
+                : 'Active'}
+            </div>
+            {state?.responsibleGambling?.lockedUntilIso && state.responsibleGambling.status !== 'active' && (
+              <div className="text-[11px] text-slate-400">
+                Until {new Date(state.responsibleGambling.lockedUntilIso).toLocaleDateString()}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 18+ Status, Budget Limit, Cooling-Off & 6-Month Self-Exclusion */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+          {/* Player Controls: Cooling-off & Self-Exclusion */}
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="text-xs font-bold text-white">01. Self-Exclusion &amp; Cooling-Off Controls</div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Self-exclusion locks your account for a minimum of 6 months and halts all promotional material. A 7-day cooling-off break is also available.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+              <button
+                type="button"
+                disabled={savingRgAction}
+                onClick={() => handleRgLock('cooling_off_7d')}
+                className="w-full py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                Activate 7-Day Cooling-Off
+              </button>
+              <button
+                type="button"
+                disabled={savingRgAction}
+                onClick={() => handleRgLock('self_excluded_6m')}
+                className="w-full py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                Self-Exclude (Minimum 6 Months)
+              </button>
+            </div>
+            {state?.responsibleGambling?.status && state.responsibleGambling.status !== 'active' && (
+              <div className="pt-2 border-t border-slate-800 space-y-2">
+                <div className="text-[11px] text-slate-300 font-semibold">
+                  24/7 Support Review Unlock
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={rgSupportNoteInput}
+                    onChange={(e) => setRgSupportNoteInput(e.target.value)}
+                    placeholder="Support ticket note (6+ chars)"
+                    className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingRgAction || rgSupportNoteInput.trim().length < 6}
+                    onClick={() => handleRgLock('support_review_unlock')}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 font-semibold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    Review
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Budget Cap & 18+ Verification */}
+          <form onSubmit={handleSaveRgLimits} className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="text-xs font-bold text-white">02. Budget Limit &amp; 18+ Verification</div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Set a strict $BC wagering budget (0 = unlimited) and confirm legal 18+ eligibility. Never borrow money or chase losses.
+            </p>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                Wager Budget Cap ($BC)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={rgBudgetInput}
+                  onChange={(e) => setRgBudgetInput(e.target.value)}
+                  className="flex-1 bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs text-white font-mono tabular-nums focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={savingRgAction}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  Save Limit
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-300">Legal Age (18+):</span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  disabled={savingRgAction}
+                  onClick={() => handleToggle18Plus(true)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                    state?.responsibleGambling?.age18Confirmed !== false
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-900 border border-slate-800 text-slate-400'
+                  }`}
+                >
+                  18+ Eligible
+                </button>
+                <button
+                  type="button"
+                  disabled={savingRgAction}
+                  onClick={() => handleToggle18Plus(false)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                    state?.responsibleGambling?.age18Confirmed === false
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-slate-900 border border-slate-800 text-slate-400'
+                  }`}
+                >
+                  Lock (&lt;18)
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* Parental Safeguards & Support Organizations */}
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="text-xs font-bold text-white">03. Help Organizations &amp; Parental Filters</div>
+            <div className="space-y-1.5 text-[11px]">
+              <a
+                href="https://www.gamblersanonymous.org/ga/"
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center justify-between text-indigo-300 hover:text-indigo-200 py-0.5"
+              >
+                <span>Gamblers Anonymous International</span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+              <a
+                href="https://www.ncpgambling.org/"
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center justify-between text-indigo-300 hover:text-indigo-200 py-0.5"
+              >
+                <span>National Council On Problem Gambling</span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+              <a
+                href="https://www.gamcare.org.uk/"
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center justify-between text-indigo-300 hover:text-indigo-200 py-0.5"
+              >
+                <span>GamCare</span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+              <a
+                href="https://www.gamblingtherapy.org/"
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center justify-between text-indigo-300 hover:text-indigo-200 py-0.5"
+              >
+                <span>Gambling Therapy</span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+            </div>
+            <div className="pt-2 border-t border-slate-800 text-[11px] text-slate-400 leading-relaxed">
+              Parents: Password-protect devices, never leave logged-in accounts unattended, keep payment cards out of reach, avoid saving passwords, and install filtering tools such as Net Nanny.
+            </div>
+          </div>
+        </div>
+
+        {/* Interactive Self-Assessment (6-Question Quick Check & GA 20-Question Index) */}
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div>
+              <div className="text-xs font-bold text-white">
+                Self-Assessment: Quick Check &amp; Gamblers Anonymous 20-Question Check
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Answering YES to a majority of the 6 quick questions or 7+ of the 20 GA questions suggests seeking support or activating self-exclusion.
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowGa20Checklist((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs text-slate-200 font-semibold cursor-pointer whitespace-nowrap"
+              >
+                {showGa20Checklist ? 'Hide 20-Question List' : 'Open 20-Question Check'}
+              </button>
+              <button
+                type="button"
+                disabled={savingRgAction}
+                onClick={handleSaveAssessment}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs text-white font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                Save Self-Check ({quickChecks.filter(Boolean).length}/6 · {ga20Checks.filter(Boolean).length}/20)
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+            {QUICK_ASSESSMENT_QUESTIONS.map((q, idx) => (
+              <label
+                key={q}
+                className="flex items-start gap-2 text-[11px] text-slate-300 bg-slate-900/70 border border-slate-800/80 rounded-lg px-3 py-2 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={quickChecks[idx]}
+                  onChange={() =>
+                    setQuickChecks((prev) => prev.map((val, i) => (i === idx ? !val : val)))
+                  }
+                  className="mt-0.5 accent-amber-500"
+                />
+                <span>{q}</span>
+              </label>
+            ))}
+          </div>
+
+          {showGa20Checklist && (
+            <div className="pt-3 border-t border-slate-800 space-y-2">
+              <div className="flex items-center justify-between text-xs font-mono tabular-nums">
+                <span className="font-semibold text-slate-200">Gamblers Anonymous 20 Questions</span>
+                <span className={ga20Checks.filter(Boolean).length >= 7 ? 'text-rose-400 font-bold' : 'text-emerald-400'}>
+                  YES Count: {ga20Checks.filter(Boolean).length} / 20 {ga20Checks.filter(Boolean).length >= 7 ? '(Seek Support / Self-Exclude)' : ''}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
+                {GA_20_QUESTIONS.map((q, idx) => (
+                  <label
+                    key={q}
+                    className="flex items-start gap-2 text-[11px] text-slate-300 bg-slate-900/60 border border-slate-800/80 rounded-lg px-3 py-2 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ga20Checks[idx]}
+                      onChange={() =>
+                        setGa20Checks((prev) => prev.map((val, i) => (i === idx ? !val : val)))
+                      }
+                      className="mt-0.5 accent-rose-500"
+                    />
+                    <span>
+                      {idx + 1}. {q}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       </section>
     </div>
   );

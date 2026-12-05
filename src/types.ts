@@ -501,6 +501,18 @@ export interface BcAmlComplianceState {
   policyNote: string;
 }
 
+export interface BcResponsibleGamblingState {
+  age18Confirmed: boolean;
+  ageConfirmedAt?: string;
+  status: 'active' | 'cooling_off_7d' | 'self_excluded_6m';
+  lockedUntilIso?: string;
+  marketingOptOut: boolean;
+  dailyWagerLimitBc: number;
+  quickAssessmentYesCount: number;
+  ga20YesCount: number;
+  lastAssessmentAt?: string;
+}
+
 export interface BcTokenStateResponse {
   success: boolean;
   tokenSymbol: 'BC';
@@ -531,6 +543,7 @@ export interface BcTokenStateResponse {
   activities: BcActivityItem[];
   amlCompliance: BcAmlComplianceState;
   withdrawals: BcWithdrawalRecord[];
+  responsibleGambling: BcResponsibleGamblingState;
 }
 
 
