@@ -1,15 +1,15 @@
 // server.ts
-import express6 from "express";
-import path5 from "path";
-import fs4 from "fs";
+import express7 from "express";
+import path6 from "path";
+import fs5 from "fs";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // server-api.ts
-import express5 from "express";
+import express6 from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
 import cors from "cors";
-import path4 from "path";
+import path5 from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, Type } from "@google/genai";
 
@@ -225,7 +225,16 @@ function persistRegistry(force = true) {
     };
     fs.writeFileSync(REGISTRY_FILE_PATH, JSON.stringify(payload, null, 2), { mode: 384 });
   } catch (err) {
-    console.warn("Unable to persist USDT gateway registry:", err?.message || err);
+    try {
+      const payload = {
+        keys: gatewayKeys.slice(0, 100),
+        wallets: merchantWalletConfig,
+        invoices: usdtInvoices.slice(0, 100)
+      };
+      fs.writeFileSync(LEGACY_TMP_REGISTRY_PATH, JSON.stringify(payload, null, 2), { mode: 384 });
+    } catch {
+      console.warn("Unable to persist USDT gateway registry:", err?.message || err);
+    }
   }
 }
 loadPersistedRegistry();
@@ -1719,37 +1728,39 @@ async function dispatchSignedWebhook(callbackUrl, payload) {
   }
 }
 function authenticateGatewayRequest(req) {
-  const authHeader = String(req.headers["authorization"] || "").trim();
-  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
   const gatewayHeaderKey = String(req.headers["x-gateway-api-key"] || "").trim();
   const standardApiKey = String(req.headers["x-api-key"] || "").trim();
-  const candidate = bearer || gatewayHeaderKey || standardApiKey;
-  if (!candidate) {
+  const authHeader = String(req.headers["authorization"] || "").trim();
+  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  const candidates = Array.from(
+    new Set([gatewayHeaderKey, standardApiKey, bearer].filter((val) => val.length > 0))
+  );
+  if (candidates.length === 0) {
     return { authorized: false };
   }
-  const candidateHash = sha256Hex(candidate);
   const envKey = process.env.CUSTOM_GATEWAY_API_KEY?.trim();
-  if (envKey) {
-    const envHash = sha256Hex(envKey);
-    if (timingSafeHexEqual(candidateHash, envHash)) {
+  const envHash = envKey ? sha256Hex(envKey) : null;
+  for (const candidate of candidates) {
+    const candidateHash = sha256Hex(candidate);
+    if (envKey && envHash && timingSafeHexEqual(candidateHash, envHash)) {
       return {
         authorized: true,
         mode: envKey.startsWith("gw_test_") ? "test" : "live",
         name: "Environment Gateway Key"
       };
     }
-  }
-  for (const record of gatewayKeys) {
-    if (timingSafeHexEqual(candidateHash, record.keyHash)) {
-      record.lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
-      record.requestCount += 1;
-      persistRegistry(false);
-      return {
-        authorized: true,
-        keyRecord: record,
-        mode: record.mode,
-        name: record.name
-      };
+    for (const record of gatewayKeys) {
+      if (timingSafeHexEqual(candidateHash, record.keyHash)) {
+        record.lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
+        record.requestCount += 1;
+        persistRegistry(false);
+        return {
+          authorized: true,
+          keyRecord: record,
+          mode: record.mode,
+          name: record.name
+        };
+      }
     }
   }
   return { authorized: false };
@@ -2506,6 +2517,7 @@ function createBdtDepositRouter(options) {
     const extraBonusBdt = roundBdt(amountBdt * bdtConfig.bonusMultiplier);
     const totalCreditBdt = roundBdt(amountBdt + extraBonusBdt);
     const customerEmail = String(req.body?.customerEmail || "customer@example.com").trim();
+    const customerName = String(req.body?.customerName || "").trim().slice(0, 80);
     const id = `bdt_${method.toLowerCase()}_${crypto2.randomBytes(6).toString("hex")}`;
     const deposit = {
       id,
@@ -2517,6 +2529,7 @@ function createBdtDepositRouter(options) {
       amountBdt,
       extraBonusBdt,
       totalCreditBdt,
+      ...customerName ? { customerName } : {},
       customerEmail,
       guidelineAcknowledged: true,
       status: "awaiting_transfer",
@@ -2653,25 +2666,1351 @@ function createBdtDepositRouter(options) {
   return router;
 }
 
-// server-bc-token.ts
+// server-bdt-resend.ts
 import express3 from "express";
 import crypto3 from "crypto";
+import dns from "dns/promises";
 import fs3 from "fs";
+import os2 from "os";
 import path3 from "path";
+var STATE_PATH = path3.resolve(process.cwd(), ".bd-gateway-resend-registry.json");
+var TMP_STATE_PATH = path3.join(os2.tmpdir(), "bd-gateway-resend-registry.json");
+var BD_MOBILE_REGEX2 = /^01[3-9]\d{8}$/;
+var DOMAIN_REGEX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
+var state = {
+  transactions: [],
+  emailLogs: []
+};
+function loadState() {
+  try {
+    const src = fs3.existsSync(STATE_PATH) ? STATE_PATH : fs3.existsSync(TMP_STATE_PATH) ? TMP_STATE_PATH : null;
+    if (!src) return;
+    const raw = fs3.readFileSync(src, "utf8");
+    if (!raw.trim()) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.transactions)) {
+      state.transactions = parsed.transactions.slice(0, 100);
+    }
+    if (Array.isArray(parsed.emailLogs)) {
+      state.emailLogs = parsed.emailLogs.slice(0, 100);
+    }
+  } catch (err) {
+    console.warn("Unable to load BD Gateway & Resend registry:", err?.message || err);
+  }
+}
+function persistState() {
+  const payload = {
+    transactions: state.transactions.slice(0, 100),
+    emailLogs: state.emailLogs.slice(0, 100)
+  };
+  try {
+    fs3.writeFileSync(STATE_PATH, JSON.stringify(payload, null, 2), { mode: 384 });
+  } catch {
+    try {
+      fs3.writeFileSync(TMP_STATE_PATH, JSON.stringify(payload, null, 2), { mode: 384 });
+    } catch {
+    }
+  }
+}
+loadState();
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+function normalizeBdPhone2(raw) {
+  const digits = String(raw || "").replace(/[\s-]/g, "").trim();
+  if (digits.startsWith("+8801") && digits.length === 14) return `0${digits.slice(4)}`;
+  if (digits.startsWith("8801") && digits.length === 13) return `0${digits.slice(3)}`;
+  return digits;
+}
+function escapeHtml(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function buildSafeReceiptHtml(params) {
+  const platform = escapeHtml(params.platformName || "PayFlow Commerce");
+  const customer = escapeHtml(params.customerName || "Valued Customer");
+  const email = escapeHtml(params.customerEmail || "customer@example.com");
+  const amountFormatted = escapeHtml(Number(params.amount || 0).toFixed(2));
+  const cur = escapeHtml((params.currency || "BDT").toUpperCase());
+  const txnId = escapeHtml(params.transactionId);
+  const method = escapeHtml(params.paymentMethod);
+  const desc = escapeHtml(params.description || "Payment Transaction");
+  const dateStr = escapeHtml(params.dateStr);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Official Payment Receipt</title>
+</head>
+<body style="margin:0;padding:24px 12px;background-color:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:580px;margin:0 auto;background-color:#1e293b;border-radius:16px;border:1px solid #334155;overflow:hidden;">
+    <tr>
+      <td style="background-color:#4338ca;padding:28px 24px;text-align:center;color:#ffffff;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;opacity:0.85;margin-bottom:6px;">${platform}</div>
+        <h1 style="margin:0;font-size:22px;font-weight:800;color:#ffffff;">Official Payment Receipt</h1>
+        <p style="margin:6px 0 0;font-size:13px;color:#e0e7ff;">Payment Confirmation &amp; Transaction Summary</p>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:26px 24px;">
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%">
+          <tr>
+            <td style="padding:18px;background-color:#0f172a;border-radius:12px;border:1px solid #334155;text-align:center;">
+              <div style="font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:0.06em;">Total Amount Confirmed</div>
+              <div style="font-size:30px;font-weight:800;color:#38bdf8;margin:6px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">${amountFormatted} ${cur}</div>
+              <div style="font-size:12px;color:#34d399;">&#10003; Confirmed via ${method}</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 0;">
+              <p style="margin:0;font-size:14px;line-height:1.6;color:#e2e8f0;">
+                Dear ${customer}, thank you for your payment of ${amountFormatted} ${cur}. Your transaction is confirmed and recorded below.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="background-color:#0f172a;border:1px solid #334155;border-radius:12px;">
+                <tr>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#94a3b8;font-size:13px;width:38%;">Transaction ID:</td>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#a5b4fc;font-size:13px;font-weight:600;text-align:right;font-family:monospace;">${txnId}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#94a3b8;font-size:13px;">Customer Name:</td>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#f8fafc;font-size:13px;font-weight:600;text-align:right;">${customer}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#94a3b8;font-size:13px;">Customer Email:</td>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#f8fafc;font-size:13px;font-weight:600;text-align:right;">${email}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#94a3b8;font-size:13px;">Description:</td>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#f8fafc;font-size:13px;font-weight:600;text-align:right;">${desc}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#94a3b8;font-size:13px;">Payment Method:</td>
+                  <td style="padding:10px 14px;border-bottom:1px solid #334155;color:#f8fafc;font-size:13px;font-weight:600;text-align:right;">${method}</td>
+                </tr>
+                <tr>
+                  <td style="padding:10px 14px;color:#94a3b8;font-size:13px;">Date &amp; Time:</td>
+                  <td style="padding:10px 14px;color:#f8fafc;font-size:13px;font-weight:600;text-align:right;">${dateStr}</td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:18px 24px;background-color:#0f172a;text-align:center;font-size:12px;color:#94a3b8;border-top:1px solid #334155;">
+        Processed securely via ${platform} Payment System. Keep this receipt for your records.
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+async function dispatchResendReceiptServerSide(params) {
+  const apiKey = process.env.RESEND_API_KEY?.trim() || "";
+  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || "receipts@yourdomain.com";
+  const subject = `Payment Receipt: ${params.amount.toFixed(2)} ${params.currency.toUpperCase()} \u2014 ${params.customerName} [${params.transactionId}]`;
+  const dateStr = (/* @__PURE__ */ new Date()).toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+  const html = buildSafeReceiptHtml({
+    platformName: params.platformName,
+    customerName: params.customerName,
+    customerEmail: params.to,
+    amount: params.amount,
+    currency: params.currency,
+    transactionId: params.transactionId,
+    paymentMethod: params.paymentMethod,
+    description: params.description,
+    dateStr
+  });
+  const logBase = {
+    id: `eml_${crypto3.randomBytes(5).toString("hex")}`,
+    to: params.to,
+    from: fromEmail,
+    subject,
+    transactionId: params.transactionId,
+    status: "sandbox_preview",
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  if (!apiKey || !process.env.RESEND_FROM_EMAIL?.trim()) {
+    logBase.status = "sandbox_preview";
+    logBase.error = "RESEND_API_KEY or RESEND_FROM_EMAIL not set in server environment. Preview logged cleanly; add both secrets to dispatch live.";
+    state.emailLogs.unshift(logBase);
+    if (state.emailLogs.length > 100) state.emailLogs.length = 100;
+    persistState();
+    return logBase;
+  }
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        from: `${params.platformName || "PayFlow Commerce"} <${fromEmail}>`,
+        to: [params.to],
+        subject,
+        html
+      }),
+      signal: AbortSignal.timeout(1e4)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      logBase.status = "failed";
+      logBase.error = data?.message || `Resend API error (HTTP ${res.status})`;
+    } else {
+      logBase.status = "sent";
+      logBase.resendId = data?.id;
+    }
+  } catch (err) {
+    logBase.status = "failed";
+    logBase.error = err?.message || "Resend API request failed";
+  }
+  state.emailLogs.unshift(logBase);
+  if (state.emailLogs.length > 100) state.emailLogs.length = 100;
+  persistState();
+  return logBase;
+}
+function getPublicOriginFromReq(req) {
+  const fwdHost = String(req.headers["x-forwarded-host"] || "").trim();
+  const host = fwdHost || String(req.get("host") || "127.0.0.1:3000").trim();
+  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
+  return `${proto}://${host}`.replace(/\/$/, "");
+}
+function getGatewayEnvChecklist() {
+  const checkVar = (name, provider, required, validator) => {
+    const raw = (process.env[name] || "").trim();
+    if (!raw) {
+      return {
+        name,
+        provider,
+        required,
+        status: "missing",
+        reason: "Not detected in backend process.env"
+      };
+    }
+    const result = validator(raw);
+    return {
+      name,
+      provider,
+      required,
+      status: result.ok ? "valid" : "invalid",
+      reason: result.ok ? result.validMsg : result.invalidMsg
+    };
+  };
+  return [
+    checkVar("AAMARPAY_STORE_ID", "aamarPay", true, (v) => ({
+      ok: v.length >= 3 && !/\s/.test(v),
+      validMsg: v === "aamarpaytest" ? "Detected official public sandbox store ID" : "Detected valid Store ID format",
+      invalidMsg: "Must be at least 3 non-whitespace characters"
+    })),
+    checkVar("AAMARPAY_SIGNATURE_KEY", "aamarPay", true, (v) => ({
+      ok: v.length >= 8 && !/\s/.test(v),
+      validMsg: "Signature key detected on server",
+      invalidMsg: "Signature key looks too short or contains whitespace"
+    })),
+    checkVar("SSLCOMMERZ_STORE_ID", "SSLCommerz", true, (v) => ({
+      ok: v.length >= 3 && !/\s/.test(v),
+      validMsg: "SSLCommerz Store ID detected on server",
+      invalidMsg: "Must be at least 3 non-whitespace characters"
+    })),
+    checkVar("SSLCOMMERZ_STORE_PASSWD", "SSLCommerz", true, (v) => ({
+      ok: v.length >= 4 && !/\s/.test(v),
+      validMsg: "SSLCommerz Store Password detected on server",
+      invalidMsg: "Password looks too short or contains whitespace"
+    })),
+    checkVar("RESEND_API_KEY", "Resend", true, (v) => ({
+      ok: v.startsWith("re_") && v.length >= 10 && !/\s/.test(v),
+      validMsg: "Valid Resend API key prefix (re_...) detected",
+      invalidMsg: 'Invalid format: Resend keys must start with "re_"'
+    })),
+    checkVar("RESEND_FROM_EMAIL", "Resend", true, (v) => ({
+      ok: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v),
+      validMsg: "Valid sender email format detected",
+      invalidMsg: "Must be a valid email address (e.g. onboarding@resend.dev)"
+    })),
+    checkVar("CUSTOM_GATEWAY_API_KEY", "Custom Gateway", false, (v) => ({
+      ok: v.startsWith("gw_") && v.length >= 10 && !/\s/.test(v),
+      validMsg: "Valid Custom Gateway override key (gw_...) detected",
+      invalidMsg: 'Invalid format: Custom Gateway keys should start with "gw_"'
+    })),
+    checkVar("CUSTOM_GATEWAY_WEBHOOK_SECRET", "Custom Gateway", false, (v) => ({
+      ok: v.length >= 8 && !/\s/.test(v),
+      validMsg: "Webhook HMAC signing secret detected",
+      invalidMsg: "Webhook secret must be at least 8 non-whitespace characters"
+    })),
+    checkVar("ETHERSCAN_API_KEY", "Etherscan V2", false, (v) => ({
+      ok: v.length >= 10 && !/\s/.test(v),
+      validMsg: "Etherscan V2 API key detected on server",
+      invalidMsg: "Etherscan API key looks too short or contains whitespace"
+    }))
+  ];
+}
+function getGatewayReadiness() {
+  return {
+    aamarpayConfigured: Boolean(
+      process.env.AAMARPAY_STORE_ID?.trim() && process.env.AAMARPAY_SIGNATURE_KEY?.trim()
+    ),
+    sslcommerzConfigured: Boolean(
+      process.env.SSLCOMMERZ_STORE_ID?.trim() && process.env.SSLCOMMERZ_STORE_PASSWD?.trim()
+    ),
+    resendConfigured: Boolean(
+      process.env.RESEND_API_KEY?.trim() && process.env.RESEND_FROM_EMAIL?.trim()
+    ),
+    resendFromEmail: process.env.RESEND_FROM_EMAIL?.trim() || ""
+  };
+}
+function sanitizeUpstreamText(raw, secrets) {
+  let clean = String(raw || "");
+  for (const s of secrets) {
+    if (s && s.length >= 4) {
+      clean = clean.split(s).join("***");
+    }
+  }
+  return clean.slice(0, 180);
+}
+async function probeIntegrationsHealth() {
+  const probeAamarPay = async () => {
+    const storeId = (process.env.AAMARPAY_STORE_ID || "").trim();
+    const signatureKey = (process.env.AAMARPAY_SIGNATURE_KEY || "").trim();
+    const isSandboxStore = storeId === "aamarpaytest";
+    const host = isSandboxStore ? "https://sandbox.aamarpay.com" : "https://sandbox.aamarpay.com";
+    const endpointChecked = `${host}/api/v1/trxcheck/request.php`;
+    if (!storeId || !signatureKey) {
+      return {
+        id: "aamarpay",
+        name: "aamarPay Gateway",
+        category: "payment_gateway",
+        configured: false,
+        keyIntegrity: "missing",
+        connectivity: "skipped",
+        overallStatus: "missing",
+        latencyMs: null,
+        summary: "AAMARPAY_STORE_ID or AAMARPAY_SIGNATURE_KEY is missing in backend environment.",
+        endpointChecked
+      };
+    }
+    if (storeId.length < 3 || signatureKey.length < 8 || /\s/.test(storeId) || /\s/.test(signatureKey)) {
+      return {
+        id: "aamarpay",
+        name: "aamarPay Gateway",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "invalid",
+        connectivity: "skipped",
+        overallStatus: "error",
+        latencyMs: null,
+        summary: "aamarPay Store ID or Signature Key format is invalid.",
+        endpointChecked
+      };
+    }
+    const start = Date.now();
+    try {
+      const qs = new URLSearchParams({
+        request_id: `PROBE_${Date.now()}`,
+        store_id: storeId,
+        signature_key: signatureKey,
+        type: "json"
+      });
+      const res = await fetch(`${endpointChecked}?${qs.toString()}`, {
+        signal: AbortSignal.timeout(6e3)
+      });
+      const latencyMs = Date.now() - start;
+      const text = await res.text().catch(() => "");
+      const lower = text.toLowerCase();
+      if (res.status === 401 || res.status === 403 || lower.includes("invalid store") || lower.includes("invalid signature") || lower.includes("authentication fail")) {
+        return {
+          id: "aamarpay",
+          name: "aamarPay Gateway",
+          category: "payment_gateway",
+          configured: true,
+          keyIntegrity: "invalid",
+          connectivity: "auth_failed",
+          overallStatus: "error",
+          latencyMs,
+          summary: `Connected to aamarPay API (${latencyMs}ms), but credentials were rejected.`,
+          endpointChecked
+        };
+      }
+      if (!res.ok && res.status >= 500) {
+        return {
+          id: "aamarpay",
+          name: "aamarPay Gateway",
+          category: "payment_gateway",
+          configured: true,
+          keyIntegrity: "valid",
+          connectivity: "unreachable",
+          overallStatus: "degraded",
+          latencyMs,
+          summary: `aamarPay upstream returned HTTP ${res.status}.`,
+          endpointChecked
+        };
+      }
+      return {
+        id: "aamarpay",
+        name: "aamarPay Gateway",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "connected",
+        overallStatus: "healthy",
+        latencyMs,
+        summary: `Verified aamarPay TLS connectivity & credential handshake (${isSandboxStore ? "Public Sandbox" : "Configured Store"}, ${latencyMs}ms).`,
+        endpointChecked
+      };
+    } catch (err) {
+      return {
+        id: "aamarpay",
+        name: "aamarPay Gateway",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "unreachable",
+        overallStatus: "error",
+        latencyMs: Date.now() - start,
+        summary: sanitizeUpstreamText(err?.message || "Unable to reach aamarPay endpoint.", [storeId, signatureKey]),
+        endpointChecked
+      };
+    }
+  };
+  const probeSslCommerz = async () => {
+    const storeId = (process.env.SSLCOMMERZ_STORE_ID || "").trim();
+    const storePasswd = (process.env.SSLCOMMERZ_STORE_PASSWD || "").trim();
+    const endpointChecked = "https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php";
+    if (!storeId || !storePasswd) {
+      return {
+        id: "sslcommerz",
+        name: "SSLCommerz Gateway",
+        category: "payment_gateway",
+        configured: false,
+        keyIntegrity: "missing",
+        connectivity: "skipped",
+        overallStatus: "missing",
+        latencyMs: null,
+        summary: "SSLCOMMERZ_STORE_ID or SSLCOMMERZ_STORE_PASSWD is not configured.",
+        endpointChecked
+      };
+    }
+    if (storeId.length < 3 || storePasswd.length < 4 || /\s/.test(storeId) || /\s/.test(storePasswd)) {
+      return {
+        id: "sslcommerz",
+        name: "SSLCommerz Gateway",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "invalid",
+        connectivity: "skipped",
+        overallStatus: "error",
+        latencyMs: null,
+        summary: "SSLCommerz Store ID or Password format is invalid.",
+        endpointChecked
+      };
+    }
+    const start = Date.now();
+    try {
+      const qs = new URLSearchParams({
+        val_id: "HEALTH_PROBE_000",
+        store_id: storeId,
+        store_passwd: storePasswd,
+        format: "json"
+      });
+      const res = await fetch(`${endpointChecked}?${qs.toString()}`, {
+        signal: AbortSignal.timeout(6e3)
+      });
+      const latencyMs = Date.now() - start;
+      const bodyText = await res.text().catch(() => "");
+      const lower = bodyText.toLowerCase();
+      if (res.status === 401 || res.status === 403 || lower.includes("credential") || lower.includes("authentication") || lower.includes("invalid store")) {
+        return {
+          id: "sslcommerz",
+          name: "SSLCommerz Gateway",
+          category: "payment_gateway",
+          configured: true,
+          keyIntegrity: "invalid",
+          connectivity: "auth_failed",
+          overallStatus: "error",
+          latencyMs,
+          summary: `Connected to SSLCommerz validator (${latencyMs}ms), but credentials were rejected.`,
+          endpointChecked
+        };
+      }
+      return {
+        id: "sslcommerz",
+        name: "SSLCommerz Gateway",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "connected",
+        overallStatus: "healthy",
+        latencyMs,
+        summary: `SSLCommerz validator endpoint reachable & credentials accepted (${latencyMs}ms).`,
+        endpointChecked
+      };
+    } catch (err) {
+      return {
+        id: "sslcommerz",
+        name: "SSLCommerz Gateway",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "unreachable",
+        overallStatus: "error",
+        latencyMs: Date.now() - start,
+        summary: sanitizeUpstreamText(err?.message || "Unable to reach SSLCommerz endpoint.", [storeId, storePasswd]),
+        endpointChecked
+      };
+    }
+  };
+  const probeResend = async () => {
+    const apiKey = (process.env.RESEND_API_KEY || "").trim();
+    const fromEmail = (process.env.RESEND_FROM_EMAIL || "").trim();
+    const endpointChecked = "https://api.resend.com/domains";
+    const validFromFormat = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromEmail);
+    if (!apiKey) {
+      return {
+        id: "resend",
+        name: "Resend Email Service",
+        category: "email_service",
+        configured: false,
+        keyIntegrity: "missing",
+        connectivity: "skipped",
+        overallStatus: "missing",
+        latencyMs: null,
+        summary: "RESEND_API_KEY is missing in backend environment.",
+        endpointChecked
+      };
+    }
+    if (!apiKey.startsWith("re_") || apiKey.length < 10 || /\s/.test(apiKey)) {
+      return {
+        id: "resend",
+        name: "Resend Email Service",
+        category: "email_service",
+        configured: true,
+        keyIntegrity: "invalid",
+        connectivity: "skipped",
+        overallStatus: "error",
+        latencyMs: null,
+        summary: 'RESEND_API_KEY must start with "re_" and contain no whitespace.',
+        endpointChecked
+      };
+    }
+    const start = Date.now();
+    try {
+      const res = await fetch(endpointChecked, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(6e3)
+      });
+      const latencyMs = Date.now() - start;
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        return {
+          id: "resend",
+          name: "Resend Email Service",
+          category: "email_service",
+          configured: true,
+          keyIntegrity: "invalid",
+          connectivity: "auth_failed",
+          overallStatus: "error",
+          latencyMs,
+          summary: `Connected to Resend API (${latencyMs}ms), but RESEND_API_KEY is invalid or revoked.`,
+          endpointChecked
+        };
+      }
+      if (res.status === 403) {
+        return {
+          id: "resend",
+          name: "Resend Email Service",
+          category: "email_service",
+          configured: true,
+          keyIntegrity: "valid",
+          connectivity: "connected",
+          overallStatus: validFromFormat ? "healthy" : "degraded",
+          latencyMs,
+          summary: validFromFormat ? `Resend API authenticated (${latencyMs}ms, sending-scoped key). Sender format valid.` : `Resend API authenticated (${latencyMs}ms, sending-scoped key), but RESEND_FROM_EMAIL is missing or invalid format.`,
+          endpointChecked
+        };
+      }
+      if (!res.ok) {
+        return {
+          id: "resend",
+          name: "Resend Email Service",
+          category: "email_service",
+          configured: true,
+          keyIntegrity: "valid",
+          connectivity: "unreachable",
+          overallStatus: "degraded",
+          latencyMs,
+          summary: sanitizeUpstreamText(data?.message || `Resend API HTTP ${res.status}`, [apiKey]),
+          endpointChecked
+        };
+      }
+      const domainsCount = Array.isArray(data?.data) ? data.data.length : 0;
+      return {
+        id: "resend",
+        name: "Resend Email Service",
+        category: "email_service",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "connected",
+        overallStatus: validFromFormat ? "healthy" : "degraded",
+        latencyMs,
+        summary: validFromFormat ? `Resend API authenticated (${latencyMs}ms \xB7 ${domainsCount} domain(s) registered) and sender format valid.` : `Resend API key valid (${latencyMs}ms \xB7 ${domainsCount} domain(s)), but RESEND_FROM_EMAIL is missing or invalid (use plain email e.g. onboarding@resend.dev).`,
+        endpointChecked
+      };
+    } catch (err) {
+      return {
+        id: "resend",
+        name: "Resend Email Service",
+        category: "email_service",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "unreachable",
+        overallStatus: "error",
+        latencyMs: Date.now() - start,
+        summary: sanitizeUpstreamText(err?.message || "Unable to reach Resend API.", [apiKey]),
+        endpointChecked
+      };
+    }
+  };
+  const probeStripe = async () => {
+    const secretKey = (process.env.STRIPE_SECRET_KEY || "").trim();
+    const endpointChecked = "https://api.stripe.com/v1/balance";
+    if (!secretKey || secretKey.includes("your_secret_key_here") || secretKey.includes("MY_")) {
+      return {
+        id: "stripe",
+        name: "Stripe API",
+        category: "payment_gateway",
+        configured: false,
+        keyIntegrity: "missing",
+        connectivity: "skipped",
+        overallStatus: "missing",
+        latencyMs: null,
+        summary: "STRIPE_SECRET_KEY is not configured or still uses placeholder.",
+        endpointChecked
+      };
+    }
+    if (!/^sk_(test|live)_[A-Za-z0-9]{10,}$/.test(secretKey)) {
+      return {
+        id: "stripe",
+        name: "Stripe API",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "invalid",
+        connectivity: "skipped",
+        overallStatus: "error",
+        latencyMs: null,
+        summary: "STRIPE_SECRET_KEY format is invalid (expected sk_test_... or sk_live_...).",
+        endpointChecked
+      };
+    }
+    const start = Date.now();
+    try {
+      const res = await fetch(endpointChecked, {
+        headers: { Authorization: `Bearer ${secretKey}` },
+        signal: AbortSignal.timeout(6e3)
+      });
+      const latencyMs = Date.now() - start;
+      if (res.status === 401) {
+        return {
+          id: "stripe",
+          name: "Stripe API",
+          category: "payment_gateway",
+          configured: true,
+          keyIntegrity: "invalid",
+          connectivity: "auth_failed",
+          overallStatus: "error",
+          latencyMs,
+          summary: `Connected to Stripe (${latencyMs}ms), but STRIPE_SECRET_KEY was rejected.`,
+          endpointChecked
+        };
+      }
+      return {
+        id: "stripe",
+        name: "Stripe API",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: res.ok ? "connected" : "unreachable",
+        overallStatus: res.ok ? "healthy" : "degraded",
+        latencyMs,
+        summary: res.ok ? `Stripe API authenticated & balance endpoint reachable (${latencyMs}ms).` : `Stripe API returned HTTP ${res.status}.`,
+        endpointChecked
+      };
+    } catch (err) {
+      return {
+        id: "stripe",
+        name: "Stripe API",
+        category: "payment_gateway",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "unreachable",
+        overallStatus: "error",
+        latencyMs: Date.now() - start,
+        summary: sanitizeUpstreamText(err?.message || "Unable to reach Stripe API.", [secretKey]),
+        endpointChecked
+      };
+    }
+  };
+  const probeEtherscan = async () => {
+    const apiKey = (process.env.ETHERSCAN_API_KEY || "").trim();
+    const endpointChecked = "https://api.etherscan.io/v2/api";
+    if (!apiKey) {
+      return {
+        id: "etherscan",
+        name: "Etherscan V2 Explorer",
+        category: "blockchain_explorer",
+        configured: false,
+        keyIntegrity: "missing",
+        connectivity: "skipped",
+        overallStatus: "missing",
+        latencyMs: null,
+        summary: "ETHERSCAN_API_KEY is optional and not configured.",
+        endpointChecked
+      };
+    }
+    const start = Date.now();
+    try {
+      const qs = new URLSearchParams({
+        chainid: "1",
+        module: "stats",
+        action: "ethsupply",
+        apikey: apiKey
+      });
+      const res = await fetch(`${endpointChecked}?${qs.toString()}`, {
+        signal: AbortSignal.timeout(6e3)
+      });
+      const latencyMs = Date.now() - start;
+      const data = await res.json().catch(() => ({}));
+      const isOk = res.ok && String(data?.status) === "1";
+      if (!isOk && String(data?.result || "").toLowerCase().includes("invalid api key")) {
+        return {
+          id: "etherscan",
+          name: "Etherscan V2 Explorer",
+          category: "blockchain_explorer",
+          configured: true,
+          keyIntegrity: "invalid",
+          connectivity: "auth_failed",
+          overallStatus: "error",
+          latencyMs,
+          summary: `Connected to Etherscan V2 (${latencyMs}ms), but API key was rejected.`,
+          endpointChecked
+        };
+      }
+      return {
+        id: "etherscan",
+        name: "Etherscan V2 Explorer",
+        category: "blockchain_explorer",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: res.ok ? "connected" : "unreachable",
+        overallStatus: isOk ? "healthy" : "degraded",
+        latencyMs,
+        summary: isOk ? `Etherscan V2 API key validated & reachable (${latencyMs}ms).` : `Etherscan V2 responded (${latencyMs}ms): ${sanitizeUpstreamText(String(data?.result || data?.message || "Unknown"), [apiKey])}`,
+        endpointChecked
+      };
+    } catch (err) {
+      return {
+        id: "etherscan",
+        name: "Etherscan V2 Explorer",
+        category: "blockchain_explorer",
+        configured: true,
+        keyIntegrity: "valid",
+        connectivity: "unreachable",
+        overallStatus: "error",
+        latencyMs: Date.now() - start,
+        summary: sanitizeUpstreamText(err?.message || "Unable to reach Etherscan V2 API.", [apiKey]),
+        endpointChecked
+      };
+    }
+  };
+  const integrations = await Promise.all([
+    probeAamarPay(),
+    probeSslCommerz(),
+    probeResend(),
+    probeStripe(),
+    probeEtherscan()
+  ]);
+  const byId = new Map(integrations.map((i) => [i.id, i]));
+  const baseChecklist = getGatewayEnvChecklist();
+  const stripeSecret = (process.env.STRIPE_SECRET_KEY || "").trim();
+  const stripeProbe = byId.get("stripe");
+  const stripeItem = {
+    name: "STRIPE_SECRET_KEY",
+    provider: "Stripe",
+    required: false,
+    status: !stripeSecret || stripeSecret.includes("your_secret_key_here") || stripeSecret.includes("MY_") ? "missing" : stripeProbe.keyIntegrity === "valid" ? "valid" : "invalid",
+    reason: stripeProbe.summary
+  };
+  const allItems = [...baseChecklist, stripeItem];
+  const envChecklist = allItems.map((item) => {
+    const rawPresent = Boolean((process.env[item.name] || "").trim());
+    let probe;
+    if (item.name === "AAMARPAY_STORE_ID" || item.name === "AAMARPAY_SIGNATURE_KEY") {
+      probe = byId.get("aamarpay");
+    } else if (item.name === "SSLCOMMERZ_STORE_ID" || item.name === "SSLCOMMERZ_STORE_PASSWD") {
+      probe = byId.get("sslcommerz");
+    } else if (item.name === "RESEND_API_KEY" || item.name === "RESEND_FROM_EMAIL") {
+      probe = byId.get("resend");
+    } else if (item.name === "ETHERSCAN_API_KEY") {
+      probe = byId.get("etherscan");
+    } else if (item.name === "STRIPE_SECRET_KEY") {
+      probe = byId.get("stripe");
+    }
+    if (!probe) {
+      return {
+        ...item,
+        configured: rawPresent,
+        keyValid: item.status === "valid",
+        serviceReachable: true,
+        latencyMs: 0
+      };
+    }
+    if (item.name === "RESEND_FROM_EMAIL") {
+      const reachable2 = probe.connectivity === "connected" || probe.connectivity === "auth_failed";
+      return {
+        ...item,
+        configured: rawPresent,
+        keyValid: item.status === "valid",
+        serviceReachable: reachable2,
+        latencyMs: probe.latencyMs
+      };
+    }
+    if (item.status === "missing") {
+      return {
+        ...item,
+        configured: false,
+        keyValid: false,
+        serviceReachable: false,
+        latencyMs: null
+      };
+    }
+    const reachable = probe.connectivity === "connected" || probe.connectivity === "auth_failed";
+    const liveValid = item.status === "valid" && probe.keyIntegrity === "valid" && (probe.connectivity === "connected" || !probe.configured);
+    let liveStatus = item.status;
+    let liveReason = item.reason;
+    if (probe.configured) {
+      if (probe.connectivity === "auth_failed" || probe.keyIntegrity === "invalid") {
+        liveStatus = "invalid";
+        liveReason = probe.summary;
+      } else if (probe.connectivity === "unreachable") {
+        liveStatus = "invalid";
+        liveReason = probe.summary;
+      } else if (probe.connectivity === "connected" && item.status === "valid") {
+        liveStatus = "valid";
+        liveReason = probe.summary;
+      }
+    }
+    return {
+      ...item,
+      status: liveStatus,
+      reason: liveReason,
+      configured: rawPresent,
+      keyValid: liveValid,
+      serviceReachable: reachable,
+      latencyMs: probe.latencyMs
+    };
+  });
+  const variables = {};
+  for (const entry of envChecklist) {
+    variables[entry.name] = entry;
+  }
+  const anyHealthyGateway = integrations.some(
+    (i) => i.category === "payment_gateway" && i.overallStatus === "healthy"
+  );
+  const resendProbe = byId.get("resend");
+  const overallHealthy = anyHealthyGateway && resendProbe?.connectivity === "connected";
+  return {
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    overallHealthy,
+    readiness: getGatewayReadiness(),
+    variables,
+    envChecklist,
+    integrations
+  };
+}
+function createBdGatewayResendRouter(options) {
+  const router = express3.Router();
+  const requireGatewayAuth = (req, res, next) => {
+    const auth = authenticateGatewayRequest(req);
+    if (!auth.authorized) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Provide a valid Custom API Key via "Authorization: Bearer gw_...", "x-gateway-api-key", or "x-api-key" header.',
+        code: "GATEWAY_UNAUTHORIZED"
+      });
+    }
+    req.gatewayAuth = auth;
+    next();
+  };
+  router.get("/v1/bd-gateway/status", requireGatewayAuth, (_req, res) => {
+    return res.json({
+      success: true,
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      readiness: getGatewayReadiness(),
+      envChecklist: getGatewayEnvChecklist(),
+      transactions: state.transactions,
+      emailLogs: state.emailLogs
+    });
+  });
+  router.post("/v1/bd-gateway/aamarpay/initiate", requireGatewayAuth, async (req, res) => {
+    const amountBdt = round2(Number(req.body?.amountBdt) || 0);
+    if (!Number.isFinite(amountBdt) || amountBdt < 10 || amountBdt > 5e5) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a valid BDT amount between 10 and 500,000 BDT."
+      });
+    }
+    const customerName = String(req.body?.customerName || "").trim().slice(0, 80);
+    const customerEmail = String(req.body?.customerEmail || "").trim().slice(0, 120);
+    const customerPhone = normalizeBdPhone2(String(req.body?.customerPhone || ""));
+    const description = String(req.body?.description || "Order Checkout Payment").trim().slice(0, 120);
+    const platformName = String(req.body?.platformName || "PayFlow Commerce").trim().slice(0, 60);
+    const environment = req.body?.environment === "live" ? "live" : "sandbox";
+    if (customerName.length < 2) {
+      return res.status(400).json({ success: false, error: "Enter customer full name (2+ characters)." });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+      return res.status(400).json({ success: false, error: "Enter a valid customer email address." });
+    }
+    if (!BD_MOBILE_REGEX2.test(customerPhone)) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a valid 11-digit BD mobile number (013\u2013019XXXXXXXX)."
+      });
+    }
+    const tranId = `AAM_${Date.now().toString().slice(-7)}_${crypto3.randomBytes(2).toString("hex").toUpperCase()}`;
+    const storeId = process.env.AAMARPAY_STORE_ID?.trim();
+    const signatureKey = process.env.AAMARPAY_SIGNATURE_KEY?.trim();
+    const origin = getPublicOriginFromReq(req);
+    const record = {
+      id: `bdtx_${crypto3.randomBytes(6).toString("hex")}`,
+      tranId,
+      provider: "aamarpay",
+      environment,
+      executionMode: storeId && signatureKey ? "official_api" : "local_sandbox",
+      amountBdt,
+      currency: "BDT",
+      customerName,
+      customerEmail,
+      customerPhone,
+      description,
+      platformName,
+      status: "initiated",
+      resendStatus: "not_sent",
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (storeId && signatureKey) {
+      const endpoint = environment === "live" ? "https://secure.aamarpay.com/jsonpost.php" : "https://sandbox.aamarpay.com/jsonpost.php";
+      try {
+        const apiRes = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            store_id: storeId,
+            signature_key: signatureKey,
+            tran_id: tranId,
+            success_url: `${origin}/api/v1/bd-gateway/callback/aamarpay?outcome=success&tran_id=${encodeURIComponent(tranId)}`,
+            fail_url: `${origin}/api/v1/bd-gateway/callback/aamarpay?outcome=failed&tran_id=${encodeURIComponent(tranId)}`,
+            cancel_url: `${origin}/api/v1/bd-gateway/callback/aamarpay?outcome=cancelled&tran_id=${encodeURIComponent(tranId)}`,
+            amount: amountBdt.toFixed(2),
+            currency: "BDT",
+            desc: description,
+            cus_name: customerName,
+            cus_email: customerEmail,
+            cus_phone: customerPhone,
+            cus_add1: "Dhaka",
+            cus_city: "Dhaka",
+            cus_country: "Bangladesh",
+            type: "json"
+          }),
+          signal: AbortSignal.timeout(12e3)
+        });
+        const data = await apiRes.json().catch(() => ({}));
+        if (!apiRes.ok || !data?.payment_url) {
+          return res.status(422).json({
+            success: false,
+            error: data?.error || data?.message || "aamarPay session initiation rejected by gateway."
+          });
+        }
+        record.gatewayPaymentUrl = String(data.payment_url);
+      } catch (err) {
+        return res.status(502).json({
+          success: false,
+          error: err?.message || "Unable to reach aamarPay gateway API."
+        });
+      }
+    }
+    state.transactions.unshift(record);
+    if (state.transactions.length > 100) state.transactions.length = 100;
+    persistState();
+    return res.status(201).json({
+      success: true,
+      transaction: record,
+      message: record.executionMode === "official_api" ? `Official aamarPay (${environment}) session created (${tranId}). Open payment_url to complete BDT checkout.` : `Local sandbox aamarPay session created (${tranId}). Add AAMARPAY_STORE_ID & AAMARPAY_SIGNATURE_KEY in Secrets for live/official sandbox checkout, or trigger the sandbox callback below.`
+    });
+  });
+  router.post("/v1/bd-gateway/sslcommerz/initiate", requireGatewayAuth, async (req, res) => {
+    const amountBdt = round2(Number(req.body?.amountBdt) || 0);
+    if (!Number.isFinite(amountBdt) || amountBdt < 10 || amountBdt > 5e5) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a valid BDT amount between 10 and 500,000 BDT."
+      });
+    }
+    const customerName = String(req.body?.customerName || "").trim().slice(0, 80);
+    const customerEmail = String(req.body?.customerEmail || "").trim().slice(0, 120);
+    const customerPhone = normalizeBdPhone2(String(req.body?.customerPhone || ""));
+    const description = String(req.body?.description || "Order Checkout Payment").trim().slice(0, 120);
+    const platformName = String(req.body?.platformName || "PayFlow Commerce").trim().slice(0, 60);
+    const environment = req.body?.environment === "live" ? "live" : "sandbox";
+    if (customerName.length < 2) {
+      return res.status(400).json({ success: false, error: "Enter customer full name (2+ characters)." });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+      return res.status(400).json({ success: false, error: "Enter a valid customer email address." });
+    }
+    if (!BD_MOBILE_REGEX2.test(customerPhone)) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a valid 11-digit BD mobile number (013\u2013019XXXXXXXX)."
+      });
+    }
+    const tranId = `SSL_${Date.now().toString().slice(-7)}_${crypto3.randomBytes(2).toString("hex").toUpperCase()}`;
+    const storeId = process.env.SSLCOMMERZ_STORE_ID?.trim();
+    const storePasswd = process.env.SSLCOMMERZ_STORE_PASSWD?.trim();
+    const origin = getPublicOriginFromReq(req);
+    const record = {
+      id: `bdtx_${crypto3.randomBytes(6).toString("hex")}`,
+      tranId,
+      provider: "sslcommerz",
+      environment,
+      executionMode: storeId && storePasswd ? "official_api" : "local_sandbox",
+      amountBdt,
+      currency: "BDT",
+      customerName,
+      customerEmail,
+      customerPhone,
+      description,
+      platformName,
+      status: "initiated",
+      resendStatus: "not_sent",
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (storeId && storePasswd) {
+      const endpoint = environment === "live" ? "https://securepay.sslcommerz.com/gwprocess/v4/api.php" : "https://sandbox.sslcommerz.com/gwprocess/v4/api.php";
+      const form = new URLSearchParams({
+        store_id: storeId,
+        store_passwd: storePasswd,
+        total_amount: amountBdt.toFixed(2),
+        currency: "BDT",
+        tran_id: tranId,
+        success_url: `${origin}/api/v1/bd-gateway/callback/sslcommerz?outcome=success&tran_id=${encodeURIComponent(tranId)}`,
+        fail_url: `${origin}/api/v1/bd-gateway/callback/sslcommerz?outcome=failed&tran_id=${encodeURIComponent(tranId)}`,
+        cancel_url: `${origin}/api/v1/bd-gateway/callback/sslcommerz?outcome=cancelled&tran_id=${encodeURIComponent(tranId)}`,
+        ipn_url: `${origin}/api/v1/bd-gateway/callback/sslcommerz`,
+        shipping_method: "NO",
+        product_name: description,
+        product_category: "Digital",
+        product_profile: "general",
+        cus_name: customerName,
+        cus_email: customerEmail,
+        cus_phone: customerPhone,
+        cus_add1: "Dhaka",
+        cus_city: "Dhaka",
+        cus_country: "Bangladesh"
+      });
+      try {
+        const apiRes = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+          signal: AbortSignal.timeout(12e3)
+        });
+        const data = await apiRes.json().catch(() => ({}));
+        if (!apiRes.ok || data?.status !== "SUCCESS" || !data?.GatewayPageURL) {
+          return res.status(422).json({
+            success: false,
+            error: data?.failedreason || "SSLCommerz session initiation failed."
+          });
+        }
+        record.gatewayPaymentUrl = String(data.GatewayPageURL);
+      } catch (err) {
+        return res.status(502).json({
+          success: false,
+          error: err?.message || "Unable to reach SSLCommerz API."
+        });
+      }
+    }
+    state.transactions.unshift(record);
+    if (state.transactions.length > 100) state.transactions.length = 100;
+    persistState();
+    return res.status(201).json({
+      success: true,
+      transaction: record,
+      message: record.executionMode === "official_api" ? `Official SSLCommerz (${environment}) session created (${tranId}). Open GatewayPageURL to pay.` : `Local sandbox SSLCommerz session created (${tranId}). Add SSLCOMMERZ_STORE_ID & SSLCOMMERZ_STORE_PASSWD in Secrets for official checkout, or test IPN confirmation below.`
+    });
+  });
+  router.all("/v1/bd-gateway/callback/:provider", async (req, res) => {
+    const provider = String(req.params.provider || "").toLowerCase();
+    if (provider !== "aamarpay" && provider !== "sslcommerz") {
+      return res.status(400).json({ success: false, error: "Unsupported gateway provider." });
+    }
+    const tranId = String(req.body?.tran_id || req.body?.tranId || req.query?.tran_id || "").trim();
+    const outcome = String(req.body?.outcome || req.query?.outcome || "success").toLowerCase();
+    const paidAmount = round2(Number(req.body?.amount ?? req.body?.amountBdt ?? 0));
+    const cardType = String(req.body?.card_type || req.body?.cardType || "Nagad / bKash").trim().slice(0, 60);
+    const valId = String(req.body?.val_id || req.body?.valId || "").trim();
+    const autoSendResend = req.body?.autoSendResend !== false;
+    const record = state.transactions.find((t) => t.tranId === tranId && t.provider === provider);
+    if (!record) {
+      return res.status(404).json({
+        success: false,
+        error: `Transaction "${tranId}" not found for ${provider}.`
+      });
+    }
+    if (record.executionMode === "local_sandbox") {
+      const auth = authenticateGatewayRequest(req);
+      if (!auth.authorized) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized: Provide a valid Custom API Key via "Authorization: Bearer gw_...", "x-gateway-api-key", or "x-api-key" header.',
+          code: "GATEWAY_UNAUTHORIZED"
+        });
+      }
+    }
+    if (record.status === "paid") {
+      return res.status(409).json({
+        success: false,
+        error: `Transaction "${tranId}" has already been verified and marked paid (replay blocked).`
+      });
+    }
+    if (outcome === "failed" || outcome === "cancelled") {
+      record.status = outcome === "cancelled" ? "cancelled" : "failed";
+      persistState();
+      return res.json({
+        success: true,
+        transaction: record,
+        message: `Transaction ${tranId} marked as ${record.status}.`
+      });
+    }
+    if (paidAmount > 0 && Math.abs(paidAmount - record.amountBdt) >= 0.01) {
+      record.status = "failed";
+      persistState();
+      return res.status(422).json({
+        success: false,
+        error: `Amount mismatch detected: expected BDT ${record.amountBdt.toFixed(2)}, callback reported BDT ${paidAmount.toFixed(2)}.`
+      });
+    }
+    if (provider === "sslcommerz" && process.env.SSLCOMMERZ_STORE_ID?.trim() && process.env.SSLCOMMERZ_STORE_PASSWD?.trim() && valId) {
+      const validateUrl = record.environment === "live" ? "https://securepay.sslcommerz.com/validator/api/validationserverAPI.php" : "https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php";
+      const qs = new URLSearchParams({
+        val_id: valId,
+        store_id: process.env.SSLCOMMERZ_STORE_ID.trim(),
+        store_passwd: process.env.SSLCOMMERZ_STORE_PASSWD.trim(),
+        format: "json"
+      });
+      const vRes = await fetch(`${validateUrl}?${qs.toString()}`, { signal: AbortSignal.timeout(1e4) });
+      const vJson = await vRes.json().catch(() => ({}));
+      if (!vRes.ok || vJson.status !== "VALID" && vJson.status !== "VALIDATED") {
+        return res.status(422).json({
+          success: false,
+          error: "SSLCommerz server-to-server validation failed."
+        });
+      }
+      if (Math.abs(Number(vJson.amount || 0) - record.amountBdt) >= 0.01) {
+        return res.status(422).json({
+          success: false,
+          error: "SSLCommerz validated amount does not match session amount."
+        });
+      }
+    }
+    if (provider === "aamarpay" && process.env.AAMARPAY_STORE_ID?.trim() && process.env.AAMARPAY_SIGNATURE_KEY?.trim() && record.executionMode === "official_api") {
+      const checkBase = record.environment === "live" ? "https://secure.aamarpay.com/api/v1/trxcheck/request.php" : "https://sandbox.aamarpay.com/api/v1/trxcheck/request.php";
+      const qs = new URLSearchParams({
+        request_id: tranId,
+        store_id: process.env.AAMARPAY_STORE_ID.trim(),
+        signature_key: process.env.AAMARPAY_SIGNATURE_KEY.trim(),
+        type: "json"
+      });
+      const cRes = await fetch(`${checkBase}?${qs.toString()}`, { signal: AbortSignal.timeout(1e4) });
+      const cJson = await cRes.json().catch(() => ({}));
+      if (!cRes.ok || String(cJson?.pay_status || "").toLowerCase() !== "successful") {
+        return res.status(422).json({
+          success: false,
+          error: "aamarPay transaction verification check did not confirm Successful status."
+        });
+      }
+    }
+    record.status = "paid";
+    record.cardType = cardType;
+    record.valId = valId || `VAL_${crypto3.randomBytes(4).toString("hex").toUpperCase()}`;
+    record.paidAt = (/* @__PURE__ */ new Date()).toISOString();
+    let emailLog;
+    if (autoSendResend) {
+      emailLog = await dispatchResendReceiptServerSide({
+        to: record.customerEmail,
+        customerName: record.customerName,
+        amount: record.amountBdt,
+        currency: "BDT",
+        transactionId: record.tranId,
+        paymentMethod: `${provider === "aamarpay" ? "aamarPay" : "SSLCommerz"} \xB7 ${cardType}`,
+        description: record.description,
+        platformName: record.platformName
+      });
+      record.resendEmailId = emailLog.id;
+      record.resendStatus = emailLog.status;
+    }
+    persistState();
+    options.onVerifiedBdGatewayPayment({
+      tranId: record.tranId,
+      provider: record.provider,
+      amountBdt: record.amountBdt,
+      customerName: record.customerName,
+      customerEmail: record.customerEmail,
+      cardType: record.cardType,
+      description: record.description
+    });
+    return res.json({
+      success: true,
+      transaction: record,
+      emailLog,
+      message: `${provider === "aamarpay" ? "aamarPay" : "SSLCommerz"} payment ${tranId} verified (BDT ${record.amountBdt.toFixed(2)}).`
+    });
+  });
+  router.get("/v1/email/dns-audit", requireGatewayAuth, async (req, res) => {
+    const rawDomain = String(req.query?.domain || "").trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
+    if (!rawDomain || !DOMAIN_REGEX.test(rawDomain)) {
+      return res.status(400).json({
+        success: false,
+        error: "Enter a valid domain name (for example: yourdomain.com)."
+      });
+    }
+    const safeResolveTxt = async (host) => {
+      try {
+        const records = await dns.resolveTxt(host);
+        return records.map((chunks) => chunks.join(""));
+      } catch {
+        return [];
+      }
+    };
+    const safeResolveMx = async (host) => {
+      try {
+        const records = await dns.resolveMx(host);
+        return records.map((r) => `${r.priority} ${r.exchange}`);
+      } catch {
+        return [];
+      }
+    };
+    const [rootTxt, dkimTxt, dmarcTxt, sendSpfTxt, sendMx] = await Promise.all([
+      safeResolveTxt(rawDomain),
+      safeResolveTxt(`resend._domainkey.${rawDomain}`),
+      safeResolveTxt(`_dmarc.${rawDomain}`),
+      safeResolveTxt(`send.${rawDomain}`),
+      safeResolveMx(`send.${rawDomain}`)
+    ]);
+    const spfMatch = rootTxt.find((t) => t.toLowerCase().startsWith("v=spf1")) || sendSpfTxt.find((t) => t.toLowerCase().startsWith("v=spf1"));
+    const dkimMatch = dkimTxt.find((t) => t.includes("DKIM1") || t.includes("p="));
+    const dmarcMatch = dmarcTxt.find((t) => t.toLowerCase().startsWith("v=dmarc1"));
+    return res.json({
+      success: true,
+      domain: rawDomain,
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      checks: [
+        {
+          type: "SPF (TXT)",
+          host: rawDomain,
+          status: spfMatch ? "verified" : "missing",
+          currentValue: spfMatch || null,
+          recommendedHost: "@ (or send)",
+          recommendedValue: "v=spf1 include:amazonses.com ~all"
+        },
+        {
+          type: "DKIM (TXT)",
+          host: `resend._domainkey.${rawDomain}`,
+          status: dkimMatch ? "verified" : "missing",
+          currentValue: dkimMatch ? `${dkimMatch.slice(0, 64)}...` : null,
+          recommendedHost: "resend._domainkey",
+          recommendedValue: "Copy exact p=... public key from Resend Dashboard -> Domains"
+        },
+        {
+          type: "DMARC (TXT)",
+          host: `_dmarc.${rawDomain}`,
+          status: dmarcMatch ? "verified" : "missing",
+          currentValue: dmarcMatch || null,
+          recommendedHost: "_dmarc",
+          recommendedValue: `v=DMARC1; p=quarantine; rua=mailto:dmarc@${rawDomain}; pct=100`
+        },
+        {
+          type: "Return-Path (MX)",
+          host: `send.${rawDomain}`,
+          status: sendMx.length > 0 ? "verified" : "missing",
+          currentValue: sendMx.length > 0 ? sendMx.join(", ") : null,
+          recommendedHost: "send",
+          recommendedValue: "10 feedback-smtp.us-east-1.amazonses.com"
+        }
+      ]
+    });
+  });
+  router.post("/v1/email/resend/send", requireGatewayAuth, async (req, res) => {
+    const to = String(req.body?.to || "").trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      return res.status(400).json({ success: false, error: "Enter a valid recipient email address." });
+    }
+    const customerName = String(req.body?.customerName || "Valued Customer").trim().slice(0, 80);
+    const amount = round2(Number(req.body?.amount) || 0);
+    const currency = String(req.body?.currency || "BDT").trim().toUpperCase().slice(0, 10);
+    const transactionId = String(req.body?.transactionId || `TXN_${Date.now().toString().slice(-6)}`).trim().slice(0, 80);
+    const paymentMethod = String(req.body?.paymentMethod || "Nagad (BDT)").trim().slice(0, 80);
+    const description = String(req.body?.description || "Order Payment Confirmation").trim().slice(0, 160);
+    const platformName = String(req.body?.platformName || "PayFlow Commerce").trim().slice(0, 60);
+    const log = await dispatchResendReceiptServerSide({
+      to,
+      customerName,
+      amount,
+      currency,
+      transactionId,
+      paymentMethod,
+      description,
+      platformName
+    });
+    return res.status(log.status === "failed" ? 502 : 201).json({
+      success: log.status !== "failed",
+      emailLog: log,
+      emailLogs: state.emailLogs,
+      message: log.status === "sent" ? `Receipt dispatched live via Resend (ID: ${log.resendId}) to ${to}.` : log.status === "sandbox_preview" ? `Receipt validated & logged (${log.id}). Configure RESEND_API_KEY and RESEND_FROM_EMAIL in Settings -> Secrets to send live.` : log.error || "Resend delivery failed."
+    });
+  });
+  return router;
+}
+
+// server-bc-token.ts
+import express4 from "express";
+import crypto4 from "crypto";
+import fs4 from "fs";
+import path4 from "path";
 var BC_MINT_ADDRESS = "BCNT4t3rv5Hva8RnUtJUJLnxzeFAabcYp8CghC1SmWin";
 var SOL_DEPOSIT_ADDRESS = "BetRtv9KEPBUkp7MzqWrkV9g4Fi6Ub9EhoHhi5HXDzDJ";
 var MIN_BC_DEPOSIT = 100;
 var HOUR_MS = 3600 * 1e3;
 var PROFIT_SHARE_PERCENT = 10;
 var AML_POLICY_NOTE = "BC.GAME strictly adheres to anti-money laundering guidelines as specified in our AML procedures. Should deposits and withdrawals appear to be attempts at coin swapping, withdrawals are withheld until (1) full KYC verification is completed to process the withdrawal, or (2) gameplay equivalent to 1x the withdrawal amount is achieved for refund. BCSwap policies may be adjusted to accommodate specific circumstances.";
-var BC_REGISTRY_PATH = path3.resolve(process.cwd(), ".bc-token-staking-registry.json");
+var BC_REGISTRY_PATH = path4.resolve(process.cwd(), ".bc-token-staking-registry.json");
 function getHourFloorMs(ms) {
   return Math.floor(ms / HOUR_MS) * HOUR_MS;
 }
 function round6(value) {
   return Math.round(value * 1e6) / 1e6;
 }
-function round2(value) {
+function round22(value) {
   return Math.round(value * 100) / 100;
 }
 var bcState = {
@@ -2709,8 +4048,8 @@ var bcState = {
 };
 function loadBcState() {
   try {
-    if (!fs3.existsSync(BC_REGISTRY_PATH)) return;
-    const raw = fs3.readFileSync(BC_REGISTRY_PATH, "utf8");
+    if (!fs4.existsSync(BC_REGISTRY_PATH)) return;
+    const raw = fs4.readFileSync(BC_REGISTRY_PATH, "utf8");
     if (!raw.trim()) return;
     const parsed = JSON.parse(raw);
     if (typeof parsed.walletBcAvailable === "number" && Number.isFinite(parsed.walletBcAvailable)) {
@@ -2775,7 +4114,7 @@ function loadBcState() {
 }
 function persistBcState() {
   try {
-    fs3.writeFileSync(BC_REGISTRY_PATH, JSON.stringify(bcState, null, 2), { mode: 384 });
+    fs4.writeFileSync(BC_REGISTRY_PATH, JSON.stringify(bcState, null, 2), { mode: 384 });
   } catch (err) {
     console.warn("Unable to persist BC token staking state:", err?.message || err);
   }
@@ -2783,7 +4122,7 @@ function persistBcState() {
 loadBcState();
 function pushActivity(item) {
   bcState.activities.unshift({
-    id: `bc_act_${crypto3.randomBytes(5).toString("hex")}`,
+    id: `bc_act_${crypto4.randomBytes(5).toString("hex")}`,
     createdAt: (/* @__PURE__ */ new Date()).toISOString(),
     ...item
   });
@@ -2821,7 +4160,7 @@ function settleElapsedRealHours() {
       if (userBcd > 0) {
         bcState.bcdUnclaimed = round6(bcState.bcdUnclaimed + userBcd);
         bcState.hourlySettlements.unshift({
-          id: `bc_settle_${crypto3.randomBytes(5).toString("hex")}`,
+          id: `bc_settle_${crypto4.randomBytes(5).toString("hex")}`,
           hourWindowLabel: formatHourWindowLabel(windowStart),
           settledAt: new Date(windowStart + HOUR_MS).toISOString(),
           inHouseProfitBcd: bcState.hourlyConfig.inHouseProfitBcdPerHour,
@@ -2901,7 +4240,7 @@ function getActiveResponsibleLockError() {
   return null;
 }
 function createBcTokenRouter(options) {
-  const router = express3.Router();
+  const router = express4.Router();
   const requireGatewayAuth = (req, res, next) => {
     const auth = authenticateGatewayRequest(req);
     if (!auth.authorized) {
@@ -2923,7 +4262,7 @@ function createBcTokenRouter(options) {
       return res.status(403).json({ success: false, error: lockErr });
     }
     const instantBcAmount = round6(Number(req.body?.instantBcAmount) || 0);
-    const wagerVolumeUsd = round2(Number(req.body?.wagerVolumeUsd) || 0);
+    const wagerVolumeUsd = round22(Number(req.body?.wagerVolumeUsd) || 0);
     if (!Number.isFinite(instantBcAmount) || instantBcAmount <= 0 || instantBcAmount > 1e7) {
       return res.status(400).json({
         success: false,
@@ -2941,7 +4280,7 @@ function createBcTokenRouter(options) {
     const now = Date.now();
     const eligibleFromMs = getHourFloorMs(now) + HOUR_MS;
     const lot = {
-      id: `lot_wgr_${crypto3.randomBytes(5).toString("hex")}`,
+      id: `lot_wgr_${crypto4.randomBytes(5).toString("hex")}`,
       source: "wager_claim",
       amountBc: instantBcAmount,
       stakedAt: new Date(now).toISOString(),
@@ -3116,7 +4455,7 @@ function createBcTokenRouter(options) {
     const now = Date.now();
     const eligibleFromMs = getHourFloorMs(now) + HOUR_MS;
     const lot = {
-      id: `lot_man_${crypto3.randomBytes(5).toString("hex")}`,
+      id: `lot_man_${crypto4.randomBytes(5).toString("hex")}`,
       source,
       amountBc: round6(actualStake),
       stakedAt: new Date(now).toISOString(),
@@ -3217,7 +4556,7 @@ function createBcTokenRouter(options) {
     const { sharedPoolBcd, userBcd } = computeHourlyRewardBcd(eligibleBc);
     bcState.bcdUnclaimed = round6(bcState.bcdUnclaimed + userBcd);
     const settlement = {
-      id: `bc_settle_${crypto3.randomBytes(5).toString("hex")}`,
+      id: `bc_settle_${crypto4.randomBytes(5).toString("hex")}`,
       hourWindowLabel: formatHourWindowLabel(currentFloor),
       settledAt: (/* @__PURE__ */ new Date()).toISOString(),
       inHouseProfitBcd: bcState.hourlyConfig.inHouseProfitBcdPerHour,
@@ -3252,7 +4591,7 @@ function createBcTokenRouter(options) {
     bcState.bcdClaimedTotal = round6(bcState.bcdClaimedTotal + claimedAmount);
     bcState.bcdUnclaimed = 0;
     const stakedRemaining = round6(bcState.stakedLots.reduce((s, l) => s + l.amountBc, 0));
-    const claimId = `bcd_clm_${crypto3.randomBytes(5).toString("hex")}`;
+    const claimId = `bcd_clm_${crypto4.randomBytes(5).toString("hex")}`;
     const customerEmail = String(req.body?.customerEmail || "customer@example.com").trim();
     pushActivity({
       type: "claim_bcd",
@@ -3281,13 +4620,13 @@ function createBcTokenRouter(options) {
     const thirdParty = Number(req.body?.thirdPartyProfitBcdPerHour);
     const totalPool = Number(req.body?.totalPoolStakedBc);
     if (Number.isFinite(inHouse) && inHouse >= 0) {
-      bcState.hourlyConfig.inHouseProfitBcdPerHour = round2(inHouse);
+      bcState.hourlyConfig.inHouseProfitBcdPerHour = round22(inHouse);
     }
     if (Number.isFinite(thirdParty) && thirdParty >= 0) {
-      bcState.hourlyConfig.thirdPartyProfitBcdPerHour = round2(thirdParty);
+      bcState.hourlyConfig.thirdPartyProfitBcdPerHour = round22(thirdParty);
     }
     if (Number.isFinite(totalPool) && totalPool >= 100) {
-      bcState.hourlyConfig.totalPoolStakedBc = round2(totalPool);
+      bcState.hourlyConfig.totalPoolStakedBc = round22(totalPool);
     }
     bcState.hourlyConfig.profitSharePercent = PROFIT_SHARE_PERCENT;
     persistBcState();
@@ -3389,7 +4728,7 @@ function createBcTokenRouter(options) {
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     if (hasSwapOrDepositPattern && !isKycVerified && !has1xGameplay) {
       const record2 = {
-        id: `wd_aml_${crypto3.randomBytes(5).toString("hex")}`,
+        id: `wd_aml_${crypto4.randomBytes(5).toString("hex")}`,
         amountBc: actualAmount,
         destinationAddress,
         status: "withheld_aml",
@@ -3415,7 +4754,7 @@ function createBcTokenRouter(options) {
       });
     }
     const record = {
-      id: `wd_ok_${crypto3.randomBytes(5).toString("hex")}`,
+      id: `wd_ok_${crypto4.randomBytes(5).toString("hex")}`,
       amountBc: actualAmount,
       destinationAddress,
       status: "processed",
@@ -3519,7 +4858,7 @@ function createBcTokenRouter(options) {
     });
   });
   router.post("/v1/bc/responsible-gambling/limits", requireGatewayAuth, (req, res) => {
-    const limitBc = round2(Math.max(0, Number(req.body?.dailyWagerLimitBc) || 0));
+    const limitBc = round22(Math.max(0, Number(req.body?.dailyWagerLimitBc) || 0));
     bcState.responsibleGambling.dailyWagerLimitBc = limitBc;
     if (typeof req.body?.marketingOptOut === "boolean") {
       bcState.responsibleGambling.marketingOptOut = req.body.marketingOptOut;
@@ -3602,7 +4941,7 @@ function createBcTokenRouter(options) {
 }
 
 // server-traffic.ts
-import express4 from "express";
+import express5 from "express";
 var API_CATALOG = [
   // Custom USDT Payment Gateway API
   {
@@ -4160,7 +5499,7 @@ function notifyTrafficCaptured(entry, hostHeader = "localhost:3000") {
   }
 }
 function createTrafficConnectorRouter(deps) {
-  const router = express4.Router();
+  const router = express5.Router();
   const getFilteredTrafficLogs = () => {
     return deps.getEventLogs().filter((l) => !l.endpoint.startsWith("/api/traffic-connector"));
   };
@@ -4399,8 +5738,8 @@ function createTrafficConnectorRouter(deps) {
 // server-api.ts
 dotenv.config();
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path4.dirname(__filename);
-var app = express5();
+var __dirname = path5.dirname(__filename);
+var app = express6();
 app.set("trust proxy", 1);
 app.use(cors());
 app.use((_req, res, next) => {
@@ -4409,12 +5748,12 @@ app.use((_req, res, next) => {
   res.setHeader("Expires", "0");
   next();
 });
-app.use(express5.json({
+app.use(express6.json({
   verify: (req, _res, buf) => {
     req.rawBody = buf;
   }
 }));
-app.use(express5.urlencoded({ extended: true }));
+app.use(express6.urlencoded({ extended: true }));
 var requestTimestamps = [
   Date.now() - 42e3,
   Date.now() - 31e3,
@@ -5037,9 +6376,28 @@ app.get("/api/health", (_req, res) => {
     status: "healthy",
     environment: process.env.NODE_ENV || "production",
     vercel: Boolean(process.env.VERCEL),
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    readiness: getGatewayReadiness(),
+    envChecklist: getGatewayEnvChecklist()
   });
 });
+app.get(
+  ["/api/health-check", "/api/health/integrations", "/api/health/env-connectivity"],
+  async (_req, res) => {
+    try {
+      const report = await probeIntegrationsHealth();
+      return res.json({
+        success: true,
+        ...report
+      });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Integration health probe failed."
+      });
+    }
+  }
+);
 app.get("/api/system-health", (_req, res) => {
   const mem = process.memoryUsage();
   const uptimeSeconds = Math.floor((Date.now() - serverStartTime) / 1e3);
@@ -6599,6 +7957,35 @@ var bdtDepositRouter = createBdtDepositRouter({
 });
 app.use("/api", bdtDepositRouter);
 app.use(bdtDepositRouter);
+var bdGatewayResendRouter = createBdGatewayResendRouter({
+  onVerifiedBdGatewayPayment: (payment) => {
+    const nowSec2 = Math.floor(Date.now() / 1e3);
+    const record = {
+      id: payment.tranId,
+      amount: payment.amountBdt,
+      amountRaw: Math.round(payment.amountBdt * 100),
+      currency: "BDT",
+      status: "succeeded",
+      isSuccess: true,
+      isFailed: false,
+      created: nowSec2,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      dateFormatted: (/* @__PURE__ */ new Date()).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" }),
+      customerEmail: payment.customerEmail,
+      customerName: payment.customerName,
+      paymentMethodType: `${payment.provider}_bdt`,
+      cardBrand: payment.provider === "aamarpay" ? "aamarPay" : "SSLCommerz",
+      cardLast4: payment.tranId.slice(-4),
+      description: `${payment.provider === "aamarpay" ? "aamarPay" : "SSLCommerz"} (${payment.cardType || "BDT"}) \xB7 ${payment.description}`,
+      livemode: false
+    };
+    sessionPaymentIntents.unshift(record);
+    if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
+  }
+});
+app.use("/api", bdGatewayResendRouter);
+app.use(bdGatewayResendRouter);
 var bcTokenRouter = createBcTokenRouter({
   onClaimedBcd: (claim) => {
     const nowSec2 = Math.floor(Date.now() / 1e3);
@@ -6692,7 +8079,7 @@ app.get("/api/client-errors", (_req, res) => {
     logs: clientLogs
   });
 });
-app.all(["/api/*", "/v1/usdt/*", "/v1/bdt/*", "/v1/bc/*", "/custom-gateway/*"], (req, res) => {
+app.all(["/api/*", "/v1/usdt/*", "/v1/bdt/*", "/v1/bd-gateway/*", "/v1/email/*", "/v1/bc/*", "/custom-gateway/*"], (req, res) => {
   res.status(404).json({
     success: false,
     error: `API Route ${req.method} ${req.path} not found.`,
@@ -6785,7 +8172,7 @@ var server_api_default = app;
 
 // server.ts
 var __filename2 = fileURLToPath2(import.meta.url);
-var __dirname2 = path5.dirname(__filename2);
+var __dirname2 = path6.dirname(__filename2);
 var PORT = process.env.PORT || 3e3;
 var isProd = process.env.NODE_ENV === "production";
 async function startServer() {
@@ -6809,18 +8196,18 @@ async function startServer() {
     mountStaticServing();
   }
   function mountStaticServing() {
-    server_api_default.use("/src/assets", express6.static(path5.join(__dirname2, "src/assets")));
-    server_api_default.use("/assets", express6.static(path5.join(__dirname2, "dist/assets")));
-    server_api_default.use("/assets", express6.static(path5.join(__dirname2, "public/assets")));
-    server_api_default.use(express6.static(path5.join(__dirname2, "dist")));
-    server_api_default.use(express6.static(path5.join(__dirname2, "public")));
+    server_api_default.use("/src/assets", express7.static(path6.join(__dirname2, "src/assets")));
+    server_api_default.use("/assets", express7.static(path6.join(__dirname2, "dist/assets")));
+    server_api_default.use("/assets", express7.static(path6.join(__dirname2, "public/assets")));
+    server_api_default.use(express7.static(path6.join(__dirname2, "dist")));
+    server_api_default.use(express7.static(path6.join(__dirname2, "public")));
     server_api_default.get("*", (_req, res) => {
-      const distIndex = path5.join(__dirname2, "dist", "index.html");
-      if (fs4.existsSync(distIndex)) {
+      const distIndex = path6.join(__dirname2, "dist", "index.html");
+      if (fs5.existsSync(distIndex)) {
         res.sendFile(distIndex);
       } else {
-        const publicIndex = path5.join(__dirname2, "index.html");
-        if (fs4.existsSync(publicIndex)) {
+        const publicIndex = path6.join(__dirname2, "index.html");
+        if (fs5.existsSync(publicIndex)) {
           res.sendFile(publicIndex);
         } else {
           res.status(404).send("Application build in progress. Please run npm run build.");

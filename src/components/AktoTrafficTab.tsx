@@ -17,6 +17,7 @@ import {
   Globe,
   Link2,
 } from 'lucide-react';
+import { getStoredGatewaySessionKey, mintGatewaySessionKey } from '../utils/gatewayAuth';
 
 interface InventoryEndpoint {
   key: string;
@@ -55,11 +56,13 @@ interface ConnectorState {
 
 interface AktoTrafficTabProps {
   activeApiKey?: string;
+  setActiveApiKey?: (key: string) => void;
   lang?: 'bn' | 'en';
 }
 
 export const AktoTrafficTab: React.FC<AktoTrafficTabProps> = ({
   activeApiKey = '',
+  setActiveApiKey,
   lang = 'bn',
 }) => {
   const [loading, setLoading] = useState(true);
@@ -126,13 +129,19 @@ export const AktoTrafficTab: React.FC<AktoTrafficTabProps> = ({
   const handleGenerateSampleTraffic = async () => {
     setGeneratingTraffic(true);
     try {
+      let keyToUse = activeApiKey.trim() || getStoredGatewaySessionKey();
+      if (!keyToUse) {
+        keyToUse = await mintGatewaySessionKey((k) => {
+          setActiveApiKey?.(k);
+        });
+      }
       const res = await fetch('/api/traffic-connector/sample-traffic', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(activeApiKey.trim() ? { 'x-gateway-api-key': activeApiKey.trim() } : {}),
+          ...(keyToUse ? { 'x-gateway-api-key': keyToUse } : {}),
         },
-        body: JSON.stringify({ gatewayApiKey: activeApiKey.trim() }),
+        body: JSON.stringify({ gatewayApiKey: keyToUse }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to generate traffic');

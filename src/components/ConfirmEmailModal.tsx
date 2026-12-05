@@ -70,12 +70,20 @@ export const ConfirmEmailModal: React.FC<ConfirmEmailModalProps> = ({
 
         <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
           <div className="flex justify-between border-b border-slate-800/80 pb-2">
+            <span className="text-slate-400">{lang === 'bn' ? 'গ্রাহকের নাম:' : 'Customer Name:'}</span>
+            <span className="font-medium text-slate-100">{data.customerName || 'Valued Customer'}</span>
+          </div>
+          <div className="flex justify-between border-b border-slate-800/80 pb-2">
             <span className="text-slate-400">{lang === 'bn' ? 'প্রাপকের ইমেইল:' : 'Recipient Email:'}</span>
             <span className="font-medium text-slate-100 select-all font-mono">{data.recipientEmail}</span>
           </div>
           <div className="flex justify-between border-b border-slate-800/80 pb-2">
             <span className="text-slate-400">{lang === 'bn' ? 'পেমেন্ট অ্যামাউন্ট:' : 'Payment Amount:'}</span>
             <span className="font-bold text-emerald-400">{formattedAmount} {cur}</span>
+          </div>
+          <div className="flex justify-between border-b border-slate-800/80 pb-2">
+            <span className="text-slate-400">{lang === 'bn' ? 'পেমেন্ট মেথড:' : 'Payment Method:'}</span>
+            <span className="font-medium text-slate-200">{data.paymentMethod || 'Credit / Debit Card'}</span>
           </div>
           <div className="flex justify-between border-b border-slate-800/80 pb-2">
             <span className="text-slate-400">{lang === 'bn' ? 'ট্রানজ্যাকশন আইডি:' : 'Transaction ID:'}</span>
@@ -89,8 +97,17 @@ export const ConfirmEmailModal: React.FC<ConfirmEmailModalProps> = ({
           )}
           <div className="flex justify-between">
             <span className="text-slate-400 shrink-0 mr-2">{lang === 'bn' ? 'ইমেইল সাবজেক্ট:' : 'Email Subject:'}</span>
-            <span className="text-slate-300 truncate max-w-[280px] font-mono text-[11px]" title={data.customSubject ? interpolateVariables(data.customSubject, data) : interpolateVariables(getSavedReceiptTemplate().subject, data)}>
-              {data.customSubject ? interpolateVariables(data.customSubject, data) : interpolateVariables(getSavedReceiptTemplate().subject, data)}
+            <span
+              className="text-slate-300 truncate max-w-[280px] font-mono text-[11px]"
+              title={
+                data.customSubject
+                  ? interpolateVariables(data.customSubject, data, getSavedReceiptTemplate().platformName)
+                  : interpolateVariables(getSavedReceiptTemplate().subject, data, getSavedReceiptTemplate().platformName)
+              }
+            >
+              {data.customSubject
+                ? interpolateVariables(data.customSubject, data, getSavedReceiptTemplate().platformName)
+                : interpolateVariables(getSavedReceiptTemplate().subject, data, getSavedReceiptTemplate().platformName)}
             </span>
           </div>
         </div>

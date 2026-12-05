@@ -339,7 +339,16 @@ function persistRegistry(force = true) {
     };
     fs.writeFileSync(REGISTRY_FILE_PATH, JSON.stringify(payload, null, 2), { mode: 0o600 });
   } catch (err) {
-    console.warn('Unable to persist USDT gateway registry:', (err as any)?.message || err);
+    try {
+      const payload: PersistedRegistryShape = {
+        keys: gatewayKeys.slice(0, 100),
+        wallets: merchantWalletConfig,
+        invoices: usdtInvoices.slice(0, 100),
+      };
+      fs.writeFileSync(LEGACY_TMP_REGISTRY_PATH, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    } catch {
+      console.warn('Unable to persist USDT gateway registry:', (err as any)?.message || err);
+    }
   }
 }
 
@@ -2064,43 +2073,47 @@ export function authenticateGatewayRequest(req: Request): {
   mode?: 'live' | 'test';
   name?: string;
 } {
-  const authHeader = String(req.headers['authorization'] || '').trim();
-  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
   const gatewayHeaderKey = String(req.headers['x-gateway-api-key'] || '').trim();
   const standardApiKey = String(req.headers['x-api-key'] || '').trim();
-  const candidate = bearer || gatewayHeaderKey || standardApiKey;
+  const authHeader = String(req.headers['authorization'] || '').trim();
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
 
-  if (!candidate) {
+  const candidates = Array.from(
+    new Set([gatewayHeaderKey, standardApiKey, bearer].filter((val) => val.length > 0))
+  );
+
+  if (candidates.length === 0) {
     return { authorized: false };
   }
 
-  const candidateHash = sha256Hex(candidate);
-
-  // Check optional server env CUSTOM_GATEWAY_API_KEY
   const envKey = process.env.CUSTOM_GATEWAY_API_KEY?.trim();
-  if (envKey) {
-    const envHash = sha256Hex(envKey);
-    if (timingSafeHexEqual(candidateHash, envHash)) {
+  const envHash = envKey ? sha256Hex(envKey) : null;
+
+  for (const candidate of candidates) {
+    const candidateHash = sha256Hex(candidate);
+
+    // Check optional server env CUSTOM_GATEWAY_API_KEY
+    if (envKey && envHash && timingSafeHexEqual(candidateHash, envHash)) {
       return {
         authorized: true,
         mode: envKey.startsWith('gw_test_') ? 'test' : 'live',
         name: 'Environment Gateway Key',
       };
     }
-  }
 
-  // Check generated API keys in server registry
-  for (const record of gatewayKeys) {
-    if (timingSafeHexEqual(candidateHash, record.keyHash)) {
-      record.lastUsedAt = new Date().toISOString();
-      record.requestCount += 1;
-      persistRegistry(false);
-      return {
-        authorized: true,
-        keyRecord: record,
-        mode: record.mode,
-        name: record.name,
-      };
+    // Check generated API keys in server registry
+    for (const record of gatewayKeys) {
+      if (timingSafeHexEqual(candidateHash, record.keyHash)) {
+        record.lastUsedAt = new Date().toISOString();
+        record.requestCount += 1;
+        persistRegistry(false);
+        return {
+          authorized: true,
+          keyRecord: record,
+          mode: record.mode,
+          name: record.name,
+        };
+      }
     }
   }
 

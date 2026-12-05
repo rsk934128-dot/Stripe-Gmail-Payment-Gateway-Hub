@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { User } from 'firebase/auth';
 import {
   KeyRound,
@@ -43,7 +43,7 @@ import { BcTokenPage } from './components/BcTokenPage';
 import { AktoTrafficTab } from './components/AktoTrafficTab';
 import { LiveConnectionModal } from './components/LiveConnectionModal';
 import { sendGmailReceipt, GmailAuthError, PaymentReceiptEmailData } from './services/gmail';
-import { mintGatewaySessionKey } from './utils/gatewayAuth';
+import { getStoredGatewaySessionKey, mintGatewaySessionKey } from './utils/gatewayAuth';
 import { StripeKeyStatus } from './types';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PWABuilderModal } from './components/PWABuilderModal';
@@ -110,12 +110,15 @@ export default function App() {
     }
   }, [keyStatus]);
 
-  // Custom USDT Gateway session key kept in React memory and auto-bootstrapped cleanly
-  const [customGatewayApiKey, setCustomGatewayApiKey] = useState<string>('');
+  // Custom USDT Gateway session key kept in sessionStorage + React memory and auto-bootstrapped cleanly once
+  const [customGatewayApiKey, setCustomGatewayApiKey] = useState<string>(() => getStoredGatewaySessionKey());
   const [newlyCreatedGatewayKey, setNewlyCreatedGatewayKey] = useState<string | null>(null);
+  const bootstrappedGatewayKeyRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (customGatewayApiKey.trim()) return;
+    if (bootstrappedGatewayKeyRef.current) return;
+    bootstrappedGatewayKeyRef.current = true;
     mintGatewaySessionKey(setCustomGatewayApiKey).catch(() => {});
   }, [customGatewayApiKey]);
 
@@ -616,12 +619,22 @@ export default function App() {
         )}
 
         {activeTab === 'traffic' && (
-          <AktoTrafficTab activeApiKey={customGatewayApiKey} lang={lang} />
+          <AktoTrafficTab
+            activeApiKey={customGatewayApiKey}
+            setActiveApiKey={setCustomGatewayApiKey}
+            lang={lang}
+          />
         )}
 
         {activeTab === 'health' && <SystemHealthTab lang={lang} />}
 
-        {activeTab === 'deployment' && <DeploymentGuideTab lang={lang} />}
+        {activeTab === 'deployment' && (
+          <DeploymentGuideTab
+            activeApiKey={customGatewayApiKey}
+            setActiveApiKey={setCustomGatewayApiKey}
+            lang={lang}
+          />
+        )}
       </main>
 
       {/* Confirmation Modal before Dispatching Gmail Email (Mandatory workspace check) */}

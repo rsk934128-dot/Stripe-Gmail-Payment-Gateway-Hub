@@ -21,6 +21,7 @@ import {
 import { PaymentReceiptEmailData } from '../services/gmail';
 import { parseJsonResponse } from '../utils/safeFetchJson';
 import { fetchWithGatewayAuth } from '../utils/gatewayAuth';
+import { BdGatewayResendPanel } from './BdGatewayResendPanel';
 
 interface BdtDepositPanelProps {
   activeApiKey: string;
@@ -104,6 +105,7 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
   const [amountInput, setAmountInput] = useState<string>('150');
   const [orderId, setOrderId] = useState<string>(() => generateUniqueOrderId());
   const [recipientNumber, setRecipientNumber] = useState<string>('');
+  const [customerName, setCustomerName] = useState<string>('');
   const [customerEmail, setCustomerEmail] = useState<string>('customer@example.com');
   const [guidelineAccepted, setGuidelineAccepted] = useState<boolean>(true);
   const [submittingDeposit, setSubmittingDeposit] = useState<boolean>(false);
@@ -125,6 +127,7 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showApiSnippet, setShowApiSnippet] = useState<boolean>(false);
+  const [bdtMode, setBdtMode] = useState<'official' | 'manual'>('official');
 
   const copyText = (text: string, id: string) => {
     if (navigator?.clipboard?.writeText) {
@@ -270,6 +273,7 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
           amountBdt: parsedAmount,
           orderId: orderId.trim(),
           recipientNumber: effectiveRecipient,
+          customerName: customerName.trim() || undefined,
           customerEmail: customerEmail.trim(),
           guidelineAcknowledged: guidelineAccepted,
         }),
@@ -346,6 +350,7 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
 
   const bdtCurlExample = `curl -X POST "${apiBaseUrl}/deposits" \\
   -H "Content-Type: application/json" \\
+  -H "x-gateway-api-key: ${activeApiKey || 'gw_live_YOUR_API_KEY'}" \\
   -H "Authorization: Bearer ${activeApiKey || 'gw_live_YOUR_API_KEY'}" \\
   -d '{
     "method": "${selectedMethod}",
@@ -358,8 +363,53 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Main 2-Column Deposit Creation & Verification Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Mode Switcher: Official BD Aggregator + Resend DNS vs Direct Nagad/bKash */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-2 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setBdtMode('official')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              bdtMode === 'official'
+                ? 'bg-emerald-600 text-white'
+                : 'text-slate-300 hover:bg-slate-800/70'
+            }`}
+          >
+            {lang === 'bn'
+              ? 'aamarPay / SSLCommerz + Resend DNS'
+              : 'aamarPay / SSLCommerz + Resend DNS'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setBdtMode('manual')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+              bdtMode === 'manual'
+                ? 'bg-emerald-600 text-white'
+                : 'text-slate-300 hover:bg-slate-800/70'
+            }`}
+          >
+            {lang === 'bn'
+              ? 'ডাইরেক্ট Nagad / bKash (ম্যানুয়াল)'
+              : 'Direct Nagad / bKash (Manual)'}
+          </button>
+        </div>
+        <div className="px-2 text-[11px] font-mono text-slate-400">
+          {bdtMode === 'official'
+            ? 'Official BD Gateway + Custom Domain Email'
+            : 'Direct Mobile Wallet Order & TrxID'}
+        </div>
+      </div>
+
+      {bdtMode === 'official' ? (
+        <BdGatewayResendPanel
+          activeApiKey={activeApiKey}
+          setActiveApiKey={setActiveApiKey}
+          lang={lang}
+        />
+      ) : (
+        <>
+          {/* Main 2-Column Deposit Creation & Verification Workspace */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Column: Currency, Method Selection, Amount + Bonus & Rules (7 cols) */}
         <section className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-4">
@@ -564,16 +614,30 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">
-                {lang === 'bn' ? 'ক্রেতার ইমেইল (রসিদের জন্য)' : 'Customer Email (for Receipt)'}
-              </label>
-              <input
-                type="email"
-                value={customerEmail}
-                onChange={(e) => setCustomerEmail(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  {lang === 'bn' ? 'ক্রেতার পূর্ণ নাম (রসিদের জন্য)' : 'Customer Full Name (for Receipt)'}
+                </label>
+                <input
+                  type="text"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="e.g. Sheikh Farid"
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  {lang === 'bn' ? 'ক্রেতার ইমেইল (রসিদের জন্য)' : 'Customer Email (for Receipt)'}
+                </label>
+                <input
+                  type="email"
+                  value={customerEmail}
+                  onChange={(e) => setCustomerEmail(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
+                />
+              </div>
             </div>
 
             {/* 3 Mandatory Deposit Rules */}
@@ -827,18 +891,31 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
                     {confirmResult.ok && confirmResult.deposit && (
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const dep = confirmResult.deposit!;
+                          const methodLabel =
+                            dep.method === 'NAGAD'
+                              ? 'Nagad'
+                              : dep.method === 'BKASH'
+                              ? 'bKash'
+                              : 'bKash1';
+                          const resolvedName =
+                            dep.customerName?.trim() ||
+                            customerName.trim() ||
+                            'Valued Customer';
                           onDispatchReceiptModal({
-                            recipientEmail: confirmResult.deposit!.customerEmail || 'customer@example.com',
-                            customerName: `${confirmResult.deposit!.method} (${confirmResult.deposit!.senderNumber})`,
-                            amount: Math.round(confirmResult.deposit!.totalCreditBdt * 100),
+                            recipientEmail: dep.customerEmail || 'customer@example.com',
+                            customerName: resolvedName,
+                            amount: Math.round(dep.totalCreditBdt * 100),
                             currency: 'BDT',
-                            paymentIntentId: confirmResult.deposit!.trxId || confirmResult.deposit!.id,
-                            description: `${confirmResult.deposit!.method} Order ${confirmResult.deposit!.orderId} · Principal BDT ${confirmResult.deposit!.amountBdt.toFixed(2)} + Extra BDT ${confirmResult.deposit!.extraBonusBdt.toFixed(2)}`,
-                            paymentMethod: `${confirmResult.deposit!.method} (BDT)`,
+                            paymentIntentId: dep.trxId || dep.id,
+                            description: `${methodLabel} Order ${dep.orderId} · Principal BDT ${dep.amountBdt.toFixed(2)} + Bonus BDT ${dep.extraBonusBdt.toFixed(2)}`,
+                            paymentMethod: dep.senderNumber
+                              ? `${methodLabel} (${dep.senderNumber})`
+                              : `${methodLabel} (BDT)`,
                             status: 'succeeded',
-                          })
-                        }
+                          });
+                        }}
                         className="w-full py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
                       >
                         <Mail className="w-3.5 h-3.5" />
@@ -1061,6 +1138,8 @@ export const BdtDepositPanel: React.FC<BdtDepositPanelProps> = ({
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 };

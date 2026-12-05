@@ -56,7 +56,7 @@ export const ReceiptTemplateCustomizer: React.FC<ReceiptTemplateCustomizerProps>
   const [testSendStatus, setTestSendStatus] = useState<{ success: boolean; msg: string } | null>(null);
 
   // Active input ref tracking for inserting placeholders at cursor
-  const [lastFocusedField, setLastFocusedField] = useState<'subject' | 'headerTitle' | 'messageBody' | 'footerText'>('messageBody');
+  const [lastFocusedField, setLastFocusedField] = useState<'platformName' | 'subject' | 'headerTitle' | 'messageBody' | 'footerText'>('messageBody');
   const subjectInputRef = useRef<HTMLInputElement>(null);
   const headerInputRef = useRef<HTMLInputElement>(null);
   const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -199,7 +199,7 @@ export const ReceiptTemplateCustomizer: React.FC<ReceiptTemplateCustomizerProps>
     }
   };
 
-  const previewSubject = interpolateVariables(template.subject, sampleData);
+  const previewSubject = interpolateVariables(template.subject, sampleData, template.platformName);
   const previewHtml = renderTemplateToHtml(template, sampleData);
 
   return (
@@ -321,6 +321,22 @@ export const ReceiptTemplateCustomizer: React.FC<ReceiptTemplateCustomizerProps>
 
           {/* Form Fields Card */}
           <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4">
+            {/* Platform / Brand Name */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                {lang === 'bn' ? 'নিজস্ব প্ল্যাটফর্ম বা প্রতিষ্ঠানের নাম (Platform Name)' : 'Your Platform / Brand Name'}
+              </label>
+              <input
+                type="text"
+                value={template.platformName}
+                onFocus={() => setLastFocusedField('platformName')}
+                onChange={(e) => handleFieldChange('platformName', e.target.value)}
+                placeholder="PayFlow Commerce"
+                className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3.5 py-2 text-sm text-white focus:outline-none"
+              />
+            </div>
+
             {/* Subject Template */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
@@ -394,7 +410,7 @@ export const ReceiptTemplateCustomizer: React.FC<ReceiptTemplateCustomizerProps>
                 value={template.footerText}
                 onFocus={() => setLastFocusedField('footerText')}
                 onChange={(e) => handleFieldChange('footerText', e.target.value)}
-                placeholder="Processed securely via Stripe Gateway. Keep for accounting."
+                placeholder="Processed securely via {platformName} Payment System. Keep for your records."
                 className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none"
               />
             </div>
@@ -508,10 +524,13 @@ export const ReceiptTemplateCustomizer: React.FC<ReceiptTemplateCustomizerProps>
               <div className="p-3 sm:p-4 max-h-[500px] overflow-y-auto space-y-3">
                 {/* Header Banner */}
                 <div className="rounded-xl bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-600 p-4 text-center text-white shadow-md">
+                  <div className="text-[10px] font-bold uppercase tracking-wider opacity-85 mb-1">
+                    {template.platformName || 'PayFlow Commerce'}
+                  </div>
                   <h4 className="font-bold text-sm leading-tight">
-                    {interpolateVariables(template.headerTitle, sampleData)}
+                    {interpolateVariables(template.headerTitle, sampleData, template.platformName)}
                   </h4>
-                  <p className="text-[10px] opacity-90 mt-0.5">Official Payment Confirmation &amp; Tax Receipt</p>
+                  <p className="text-[10px] opacity-90 mt-0.5">Payment Confirmation &amp; Transaction Receipt</p>
                 </div>
 
                 {/* Status Badge */}
@@ -523,41 +542,47 @@ export const ReceiptTemplateCustomizer: React.FC<ReceiptTemplateCustomizerProps>
 
                 {/* Amount Box */}
                 <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 text-center space-y-0.5">
-                  <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Total Amount Paid</span>
+                  <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Total Amount Confirmed</span>
                   <span className="text-xl font-extrabold text-sky-400 font-mono block">
                     {(sampleData.amount / 100).toFixed(2)} {sampleData.currency.toUpperCase()}
                   </span>
-                  <span className="text-[10px] text-emerald-400 font-medium block">✓ Verified via Stripe</span>
+                  <span className="text-[10px] text-emerald-400 font-medium block">
+                    ✓ Confirmed via {sampleData.paymentMethod || 'Card Payment'}
+                  </span>
                 </div>
 
                 {/* Customer Message Box */}
                 <div className="bg-slate-900/80 border-l-3 border-indigo-500 rounded-r-xl p-3 text-xs text-slate-200 leading-relaxed space-y-2 whitespace-pre-line font-sans">
-                  {interpolateVariables(template.messageBody, sampleData)}
+                  {interpolateVariables(template.messageBody, sampleData, template.platformName)}
                 </div>
 
-                {/* Meta details list */}
-                <div className="bg-slate-900/50 rounded-xl p-2.5 border border-slate-800/80 space-y-1.5 text-[11px]">
-                  <div className="flex justify-between text-slate-400">
+                {/* Meta details table (single clean place, zero duplicates) */}
+                <div className="bg-slate-900/50 rounded-xl p-3 border border-slate-800/80 space-y-2 text-[11px]">
+                  <div className="flex justify-between gap-3 text-slate-400 border-b border-slate-800/70 pb-1.5">
                     <span>Transaction ID:</span>
-                    <span className="font-mono text-slate-200 truncate max-w-[130px]">{sampleData.paymentIntentId}</span>
+                    <span className="font-mono text-indigo-300 truncate max-w-[140px]">{sampleData.paymentIntentId}</span>
                   </div>
-                  <div className="flex justify-between text-slate-400">
-                    <span>Customer:</span>
-                    <span className="text-slate-200">{sampleData.customerName}</span>
+                  <div className="flex justify-between gap-3 text-slate-400 border-b border-slate-800/70 pb-1.5">
+                    <span>Customer Name:</span>
+                    <span className="text-slate-200 font-medium">{sampleData.customerName}</span>
                   </div>
-                  <div className="flex justify-between text-slate-400">
-                    <span>Email:</span>
-                    <span className="text-slate-200 truncate max-w-[140px]">{sampleData.recipientEmail}</span>
+                  <div className="flex justify-between gap-3 text-slate-400 border-b border-slate-800/70 pb-1.5">
+                    <span>Customer Email:</span>
+                    <span className="text-slate-200 truncate max-w-[150px]">{sampleData.recipientEmail}</span>
                   </div>
-                  <div className="flex justify-between text-slate-400">
-                    <span>Date:</span>
+                  <div className="flex justify-between gap-3 text-slate-400 border-b border-slate-800/70 pb-1.5">
+                    <span>Payment Method:</span>
+                    <span className="text-slate-200 font-medium">{sampleData.paymentMethod}</span>
+                  </div>
+                  <div className="flex justify-between gap-3 text-slate-400">
+                    <span>Date &amp; Time:</span>
                     <span className="text-slate-300">{sampleData.date}</span>
                   </div>
                 </div>
 
                 {/* Footer text */}
                 <div className="text-[10px] text-slate-500 text-center leading-relaxed pt-2 border-t border-slate-800/80">
-                  {interpolateVariables(template.footerText, sampleData)}
+                  {interpolateVariables(template.footerText, sampleData, template.platformName)}
                 </div>
               </div>
             </div>

@@ -34,7 +34,11 @@ import {
 } from '../types';
 import { PaymentReceiptEmailData } from '../services/gmail';
 import { parseJsonResponse } from '../utils/safeFetchJson';
-import { fetchWithGatewayAuth } from '../utils/gatewayAuth';
+import {
+  fetchWithGatewayAuth,
+  mintGatewaySessionKey,
+  storeGatewaySessionKey,
+} from '../utils/gatewayAuth';
 import { BdtDepositPanel } from './BdtDepositPanel';
 import { BcTokenPage } from './BcTokenPage';
 
@@ -273,6 +277,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
       });
       const data = await parseJsonResponse(res);
       if (res.ok && data.apiKey) {
+        storeGatewaySessionKey(data.apiKey);
         setNewlyCreatedKey(data.apiKey);
         setActiveApiKey(data.apiKey);
         setApiHealthResult({
@@ -301,8 +306,13 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
     }
     if (autoBootstrapAttemptedRef.current) return;
     autoBootstrapAttemptedRef.current = true;
-    handleGenerateApiKey('Console Live Session', 'live');
-  }, [activeApiKey, fetchInvoices, handleGenerateApiKey]);
+    mintGatewaySessionKey(setActiveApiKey)
+      .then((key) => {
+        loadMetadata();
+        fetchInvoices(key);
+      })
+      .catch(() => {});
+  }, [activeApiKey, fetchInvoices, loadMetadata, setActiveApiKey]);
 
   const handleRevokeKey = async (id: string) => {
     try {
@@ -727,6 +737,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
 
   const curlSnippet = `curl -X POST "${apiBaseUrl}/invoices" \\
   -H "Content-Type: application/json" \\
+  -H "x-gateway-api-key: ${activeApiKey || 'gw_live_YOUR_API_KEY'}" \\
   -H "Authorization: Bearer ${activeApiKey || 'gw_live_YOUR_API_KEY'}" \\
   -d '{
     "network": "${invoiceNetwork}",
@@ -740,6 +751,7 @@ export const CustomApiUsdtTab: React.FC<CustomApiUsdtTabProps> = ({
   method: "POST",
   headers: {
     "Content-Type": "application/json",
+    "x-gateway-api-key": "${activeApiKey || 'gw_live_YOUR_API_KEY'}",
     "Authorization": "Bearer ${activeApiKey || 'gw_live_YOUR_API_KEY'}"
   },
   body: JSON.stringify({
@@ -2383,14 +2395,14 @@ console.log("Verified:", data.verification?.verified, data.verification?.amountU
                   onClick={() =>
                     onDispatchReceiptModal({
                       recipientEmail: invoiceEmail || 'customer@example.com',
-                      customerName: verificationResult.fromAddress
-                        ? `${verificationResult.tokenSymbol || 'USDT'} Payer (${verificationResult.fromAddress.slice(0, 8)}...)`
-                        : `${verificationResult.tokenSymbol || 'USDT'} Payer`,
+                      customerName: 'Valued Customer',
                       amount: Math.round((verificationResult.amountUsdt || 0) * 100),
                       currency: verificationResult.tokenSymbol || 'USDT',
                       paymentIntentId: verificationResult.txHash,
-                      description: `Verified On-Chain ${verificationResult.networkName} Payment`,
-                      paymentMethod: `${verificationResult.networkName} (On-Chain)`,
+                      description: `Confirmed On-Chain ${verificationResult.networkName} Payment`,
+                      paymentMethod: verificationResult.fromAddress
+                        ? `${verificationResult.networkName} (${verificationResult.fromAddress.slice(0, 8)}...)`
+                        : `${verificationResult.networkName} (On-Chain)`,
                       status: 'succeeded',
                     })
                   }

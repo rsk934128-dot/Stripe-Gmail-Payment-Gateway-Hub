@@ -421,6 +421,7 @@ export interface BdtDepositOrder {
   transferredAmountBdt?: number;
   senderNumber?: string;
   trxId?: string;
+  customerName?: string;
   customerEmail: string;
   guidelineAcknowledged: boolean;
   status: 'awaiting_transfer' | 'credited' | 'amount_mismatch' | 'rejected';

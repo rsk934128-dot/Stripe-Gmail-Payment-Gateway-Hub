@@ -113,8 +113,8 @@ export async function sendGmailReceipt(data: PaymentReceiptEmailData): Promise<{
 
   const template = data.templateOverride || getSavedReceiptTemplate();
   const subject = data.customSubject
-    ? interpolateVariables(data.customSubject, data)
-    : interpolateVariables(template.subject, data);
+    ? interpolateVariables(data.customSubject, data, template.platformName)
+    : interpolateVariables(template.subject, data, template.platformName);
   const htmlBody = generateReceiptHtml(data);
 
   // Construct RFC 2822 email format

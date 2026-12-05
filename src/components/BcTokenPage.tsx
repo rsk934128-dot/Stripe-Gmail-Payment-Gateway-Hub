@@ -157,6 +157,8 @@ export const BcTokenPage: React.FC<BcTokenPageProps> = ({
         if (data.responsibleGambling) {
           setRgBudgetInput(String(data.responsibleGambling.dailyWagerLimitBc ?? 0));
         }
+      } else {
+        setStatusMsg({ ok: false, text: data?.error || 'Failed to load BC Token state.' });
       }
     } catch (err: any) {
       setStatusMsg({ ok: false, text: err?.message || 'Failed to load BC Token state.' });

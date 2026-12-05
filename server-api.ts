@@ -8,6 +8,12 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createUsdtGatewayRouter } from './server-usdt.ts';
 import { createBdtDepositRouter } from './server-bdt.ts';
+import {
+  createBdGatewayResendRouter,
+  getGatewayEnvChecklist,
+  getGatewayReadiness,
+  probeIntegrationsHealth,
+} from './server-bdt-resend.ts';
 import { createBcTokenRouter } from './server-bc-token.ts';
 import { createTrafficConnectorRouter, notifyTrafficCaptured } from './server-traffic.ts';
 
@@ -835,15 +841,36 @@ async function processHeuristicAgent(message: string, email: string, stripe: Str
   };
 }
 
-// Health check endpoint for Vercel / server monitoring
+// Health check endpoint for Vercel / server monitoring & environment checklist
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'healthy',
     environment: process.env.NODE_ENV || 'production',
     vercel: Boolean(process.env.VERCEL),
     timestamp: new Date().toISOString(),
+    readiness: getGatewayReadiness(),
+    envChecklist: getGatewayEnvChecklist(),
   });
 });
+
+// Live connectivity & key integrity health probe for configured gateways and Resend email
+app.get(
+  ['/api/health-check', '/api/health/integrations', '/api/health/env-connectivity'],
+  async (_req: Request, res: Response) => {
+    try {
+      const report = await probeIntegrationsHealth();
+      return res.json({
+        success: true,
+        ...report,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Integration health probe failed.',
+      });
+    }
+  }
+);
 
 // -----------------------------------------------------------------------------
 // Real-Time System Health & Bottleneck Diagnostics Endpoints
@@ -2746,6 +2773,37 @@ const bdtDepositRouter = createBdtDepositRouter({
 app.use('/api', bdtDepositRouter);
 app.use(bdtDepositRouter);
 
+const bdGatewayResendRouter = createBdGatewayResendRouter({
+  onVerifiedBdGatewayPayment: (payment) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const record: StoredPaymentIntentItem = {
+      id: payment.tranId,
+      amount: payment.amountBdt,
+      amountRaw: Math.round(payment.amountBdt * 100),
+      currency: 'BDT',
+      status: 'succeeded',
+      isSuccess: true,
+      isFailed: false,
+      created: nowSec,
+      createdAt: new Date().toISOString(),
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      dateFormatted: new Date().toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }),
+      customerEmail: payment.customerEmail,
+      customerName: payment.customerName,
+      paymentMethodType: `${payment.provider}_bdt`,
+      cardBrand: payment.provider === 'aamarpay' ? 'aamarPay' : 'SSLCommerz',
+      cardLast4: payment.tranId.slice(-4),
+      description: `${payment.provider === 'aamarpay' ? 'aamarPay' : 'SSLCommerz'} (${payment.cardType || 'BDT'}) · ${payment.description}`,
+      livemode: false,
+    };
+    sessionPaymentIntents.unshift(record);
+    if (sessionPaymentIntents.length > 200) sessionPaymentIntents.length = 200;
+  },
+});
+
+app.use('/api', bdGatewayResendRouter);
+app.use(bdGatewayResendRouter);
+
 const bcTokenRouter = createBcTokenRouter({
   onClaimedBcd: (claim) => {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -2866,7 +2924,7 @@ app.get('/api/client-errors', (_req: Request, res: Response) => {
 // -----------------------------------------------------------------------------
 // 404 Route Not Found for Unrecognized /api/* Endpoints
 // -----------------------------------------------------------------------------
-app.all(['/api/*', '/v1/usdt/*', '/v1/bdt/*', '/v1/bc/*', '/custom-gateway/*'], (req: Request, res: Response) => {
+app.all(['/api/*', '/v1/usdt/*', '/v1/bdt/*', '/v1/bd-gateway/*', '/v1/email/*', '/v1/bc/*', '/custom-gateway/*'], (req: Request, res: Response) => {
   res.status(404).json({
     success: false,
     error: `API Route ${req.method} ${req.path} not found.`,

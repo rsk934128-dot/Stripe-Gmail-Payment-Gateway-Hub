@@ -31,6 +31,7 @@ export interface BdtDepositOrder {
   transferredAmountBdt?: number;
   senderNumber?: string;
   trxId?: string;
+  customerName?: string;
   customerEmail: string;
   guidelineAcknowledged: boolean;
   status: 'awaiting_transfer' | 'credited' | 'amount_mismatch' | 'rejected';
@@ -394,6 +395,7 @@ export function createBdtDepositRouter(options: {
     const extraBonusBdt = roundBdt(amountBdt * bdtConfig.bonusMultiplier);
     const totalCreditBdt = roundBdt(amountBdt + extraBonusBdt);
     const customerEmail = String(req.body?.customerEmail || 'customer@example.com').trim();
+    const customerName = String(req.body?.customerName || '').trim().slice(0, 80);
     const id = `bdt_${method.toLowerCase()}_${crypto.randomBytes(6).toString('hex')}`;
 
     const deposit: BdtDepositOrder = {
@@ -406,6 +408,7 @@ export function createBdtDepositRouter(options: {
       amountBdt,
       extraBonusBdt,
       totalCreditBdt,
+      ...(customerName ? { customerName } : {}),
       customerEmail,
       guidelineAcknowledged: true,
       status: 'awaiting_transfer',
